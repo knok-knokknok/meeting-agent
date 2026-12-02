@@ -240,15 +240,34 @@ def web_search(station, request, saved, key, model, base_url=None):
         return {'status': 'searched', 'text': response.output_text, 'sources': sources,
                 'checked_at': datetime.now(ZoneInfo('Asia/Seoul')).isoformat()}
     except Exception as exc:
-        msg = str(exc).lower()
-        if 'disabled' in msg or '403' in msg or 'permission' in msg:
-            message = '현재 키의 발급 조직 또는 API 제공업체가 웹 검색을 허용하지 않습니다. 해당 키 관리자에게 확인하세요.'
-        elif '401' in msg:
-            message = 'API 인증에 실패했습니다. 실행 환경의 키를 확인하세요.'
-        else:
-            message = '웹 검색을 완료하지 못했습니다. API 제공 주소·모델의 Responses API 및 web_search 지원 여부를 확인하세요.'
-        # 원본 오류에는 키/요청 내용이 들어갈 수 있어 UI·로그에 노출하지 않는다.
-        return {'status': 'unavailable', 'text': message, 'sources': links}
+        # 분류는 예외 타입과 HTTP 상태 우선. 일반 문구의 'permission' 등으로
+        # 권한 오류라고 오판하지 않으며, 원본 예외에는 민감정보가 섞일 수 있어 출력하지 않는다.
+        try:
+            import openai
+            if isinstance(exc, openai.AuthenticationError):
+                return {'status': 'authentication_error', 'text': 'API 키 인증에 실패했습니다. 키가 유효한지 확인하세요.', 'sources': links}
+            if isinstance(exc, openai.RateLimitError):
+                return {'status': 'rate_limit', 'text': 'API 사용 한도 또는 결제 한도에 도달했습니다. 발급처의 사용량을 확인하세요.', 'sources': links}
+            if isinstance(exc, openai.APIStatusError):
+                code = exc.status_code
+                body = getattr(exc, 'body', None)
+                error = body.get('error', {}) if isinstance(body, dict) else {}
+                err_code = str(error.get('code', '')).lower() if isinstance(error, dict) else ''
+                err_type = str(error.get('type', '')).lower() if isinstance(error, dict) else ''
+                if code == 403 and any(x in err_code + ' ' + err_type for x in ('tool_disabled', 'hosted_tool_disabled', 'web_search_disabled')):
+                    return {'status': 'tool_disabled', 'text': 'API 제공 조직에서 웹 검색 도구를 비활성화했다고 응답했습니다. 해당 키의 조직 설정을 확인하세요.', 'sources': links}
+                if code == 401:
+                    return {'status': 'authentication_error', 'text': 'API 키 인증에 실패했습니다. 키가 유효한지 확인하세요.', 'sources': links}
+                if code == 403:
+                    return {'status': 'forbidden', 'text': 'API 제공처가 요청을 거부했습니다. 키 권한, 프로젝트, API 제공 주소를 확인하세요.', 'sources': links}
+                if code == 400:
+                    return {'status': 'bad_request', 'text': 'API가 웹 검색 요청을 받아들이지 않았습니다. 모델과 API 주소가 Responses API의 web_search를 지원하는지 확인하세요.', 'sources': links}
+                return {'status': 'api_error', 'text': f'웹 검색 API가 HTTP {code} 오류를 반환했습니다. API 제공처와 모델 설정을 확인하세요.', 'sources': links}
+            if isinstance(exc, (openai.APIConnectionError, TimeoutError)):
+                return {'status': 'connection_error', 'text': 'API 서버에 연결하지 못했습니다. 인터넷 연결과 API 주소를 확인하세요.', 'sources': links}
+        except ImportError:
+            pass
+        return {'status': 'unexpected_error', 'text': '예상하지 못한 오류로 웹 검색을 완료하지 못했습니다. 앱 관리자 로그에서 오류 종류를 확인하세요.', 'sources': links}
 
 
 def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=None, budget=None):

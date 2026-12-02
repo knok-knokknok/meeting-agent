@@ -6,15 +6,21 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 import agent
 
+def secret(name, default=''):
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
 st.set_page_config(page_title='우리 어디서 볼까?', page_icon='🚉', layout='wide')
 st.title('우리 어디서 볼까?')
 st.caption('출발역은 이동 기준으로 비교하고, 선정 역의 활동은 ChromaDB와 웹에서 찾습니다.')
 
 with st.sidebar:
     st.header('연결 설정')
-    key = st.text_input('OpenAI API 키', type='password', value=os.getenv('OPENAI_API_KEY', ''))
-    model = st.text_input('모델', value=agent.MODEL)
-    base_url = st.text_input('API 주소 (외부 발급 키에 필요한 경우)', value=os.getenv('OPENAI_BASE_URL', ''))
+    key = st.text_input('OpenAI API 키', type='password', value=secret('OPENAI_API_KEY', os.getenv('OPENAI_API_KEY', '')))
+    model = st.text_input('모델', value=secret('OPENAI_MODEL', os.getenv('OPENAI_MODEL', agent.MODEL)))
+    base_url = st.text_input('API 주소 (외부 발급 키에 필요한 경우)', value=secret('OPENAI_BASE_URL', os.getenv('OPENAI_BASE_URL', '')))
     st.caption('일반 OpenAI 키는 API 주소를 비워두세요. 외부 발급 키는 발급처의 /v1 주소와 모델 지원을 확인하세요.')
     st.caption('키는 서버 파일·ChromaDB에 저장하지 않습니다. 웹 검색에는 발급처의 권한과 지원이 필요합니다.')
     with st.expander('지원 역 보기'):
