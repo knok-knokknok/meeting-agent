@@ -26,18 +26,19 @@ STATIONS = sorted({n['station'] for n in NETWORK['nodes']})
 MODEL = os.getenv('OPENAI_MODEL', '')
 DIM = 384
 NAVER_LOCAL_APIS = {
-    'hub': ('https://naverapihub.apigw.ntruss.com/search/v1/local',
-            'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
-    'hub_blog': ('https://naverapihub.apigw.ntruss.com/search/v1/blog',
-                 'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
-    'developers': ('https://openapi.naver.com/v1/search/local.json',
-                   'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
+    "hub": (
+        "https://naverapihub.apigw.ntruss.com/search/v1/local",
+        "X-NCP-APIGW-API-KEY-ID",
+        "X-NCP-APIGW-API-KEY",
+    ),
 }
+
 NAVER_BLOG_APIS = {
-    'hub': ('https://naverapihub.apigw.ntruss.com/search/v1/blog',
-            'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
-    'developers': ('https://openapi.naver.com/v1/search/blog.json',
-                   'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
+    "hub": (
+        "https://naverapihub.apigw.ntruss.com/search/v1/blog",
+        "X-NCP-APIGW-API-KEY-ID",
+        "X-NCP-APIGW-API-KEY",
+    ),
 }
 
 
