@@ -26,19 +26,16 @@ STATIONS = sorted({n['station'] for n in NETWORK['nodes']})
 MODEL = os.getenv('OPENAI_MODEL', '')
 DIM = 384
 NAVER_LOCAL_APIS = {
-    "hub": (
-        "https://naverapihub.apigw.ntruss.com/search/v1/local",
-        "X-NCP-APIGW-API-KEY-ID",
-        "X-NCP-APIGW-API-KEY",
-    ),
+    'hub': ('https://naverapihub.apigw.ntruss.com/search/v1/local',
+            'X-NCP-APIGW-API-KEY-ID', 'X-NCP-APIGW-API-KEY'),
+    'developers': ('https://openapi.naver.com/v1/search/local.json',
+                   'X-Naver-Client-Id', 'X-Naver-Client-Secret'),
 }
-
 NAVER_BLOG_APIS = {
-    "hub": (
-        "https://naverapihub.apigw.ntruss.com/search/v1/blog",
-        "X-NCP-APIGW-API-KEY-ID",
-        "X-NCP-APIGW-API-KEY",
-    ),
+    'hub': ('https://naverapihub.apigw.ntruss.com/search/v1/blog',
+            'X-NCP-APIGW-API-KEY-ID', 'X-NCP-APIGW-API-KEY'),
+    'developers': ('https://openapi.naver.com/v1/search/blog.json',
+                   'X-Naver-Client-Id', 'X-Naver-Client-Secret'),
 }
 
 
@@ -448,41 +445,47 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     trace.append({'tool': 'nearby_stations', 'observation': '2역 이내도 이동 기준으로 비교. 활동 목록으로 자동 변경하지 않음'})
     saved = {c: knowledge.search(best['station'], c, text) for c in req['categories']}
     trace.append({'tool': 'chroma_search', 'observation': {c: len(v) for c, v in saved.items()}})
-    # 요청 시 블로그에서 새 장소 후보를 찾고, 실패/한도 초과면 로컬 DB로 폴백.
-    pool=knowledge.search(best['station'],None,text,limit=100)
-    db_activities=[];seen=set();deferred=[]
-    for place in pool:
-        signature=tuple(c for c in ['식당','카페','술집','놀거리'] if place.get('tag_'+c))
-        (deferred if signature in seen else db_activities).append(place);seen.add(signature)
-    db_activities=(db_activities+deferred)[:3]
+    # 검색 시 역+활동 종류로 상호 후보를 찾고, 각 상호의 블로그 후기를 근거로 제시한다.
     area={'양평_5호선':'서울 영등포구 양평역','양평_경의중앙선':'경기도 양평군 양평역','신촌_2호선':'서울 신촌역','신촌_경의중앙선':'서울 신촌기차역'}.get(best['station'],station_label(best['station']))
+    local=naver_local_search(best['station'],req['categories'],naver_client_id,naver_client_secret,naver_provider)
     activities=[];blog_status=[];limited=False
-    for category in req['categories']:
-        if limited:break
-        found=naver_blog_search(f'{area} {category} 추천 장소 후기',naver_client_id,naver_client_secret,naver_provider)
-        blog_status.append(found['status'])
-        if found['status']=='rate_limit':limited=True
-        for post in found.get('posts',[]):
-            activities.append({'id':'blog_'+hashlib.sha1((post.get('url') or post['title']).encode()).hexdigest()[:12],
-                'place_id':'','name':post['title'],'station':best['station'],'category':category,
-                'feature':post.get('summary',''),'source_url':post.get('url'),'verification_status':'네이버 블로그 검색 결과; 실제 장소·영업 여부는 방문 전 확인',
-                'checked_at':datetime.now(ZoneInfo('Asia/Seoul')).date().isoformat(),'blog':{'status':'searched','posts':[post]}})
-            if len(activities)>=3:break
+    if local['status'] in ['searched','partial']:
+        for group in local['groups']:
+            for candidate in group.get('places',[]):
+                if len(activities)>=3: break
+                query=f"{area} {candidate['name']} 후기"
+                result=naver_blog_search(query,naver_client_id,naver_client_secret,naver_provider)
+                blog_status.append(result['status'])
+                if result['status']=='rate_limit': limited=True
+                activities.append({'id':'naver_'+hashlib.sha1((candidate['name']+candidate.get('address','')).encode()).hexdigest()[:12],
+                    'place_id':'','name':candidate['name'],'station':best['station'],'category':candidate['category'] or group['query'],
+                    'feature':candidate.get('address','') or '네이버 장소 검색 결과', 'source_url':candidate.get('url'),
+                    'verification_status':'역과 활동 종류로 네이버 장소 검색; 블로그 후기 근거 연결',
+                    'checked_at':datetime.now(ZoneInfo('Asia/Seoul')).date().isoformat(),
+                    'blog':{'status':result['status'],'posts':result.get('posts',[])}})
+                if limited: break
+            if limited or len(activities)>=3: break
+    # 네이버 인증/한도/검색 실패 시 기존 사용자 조사 DB를 추천 후보로 사용한다.
     if len(activities)<3:
-        for place in db_activities:
+        pool=knowledge.search(best['station'],None,text,limit=100)
+        seen={x['name'].casefold() for x in activities};deferred=[]
+        for place in pool:
+            if place['name'].casefold() in seen: continue
+            (deferred if place.get('category') in [x['category'] for x in activities] else activities).append(place)
+            seen.add(place['name'].casefold())
             if len(activities)>=3:break
-            activities.append(dict(place,blog={'status':'database_fallback','posts':[]}))
-    activities=activities[:3]
-    trace.append({'tool':'naver_blog_search','observation':blog_status or ['unavailable']})
-    if limited or len(activities)<3 or not blog_status or all(x in ['unavailable','error','configuration_error'] for x in blog_status):
-        trace.append({'tool':'activity_fallback','observation':'네이버 한도 초과 또는 검색 불가. 로컬 DB 장소로 추천 보완'})
-    naver={'status':'skipped','groups':[]}
-    trace.append({'tool':'naver_local_search','observation':'블로그 추천에 통합'})
+        activities=(activities+deferred)[:3]
+        for place in activities:
+            place.setdefault('blog',{'status':'database_fallback','posts':[]})
+    trace.append({'tool':'naver_local_search','observation':local['status']})
+    trace.append({'tool':'naver_blog_search','observation':blog_status or ['skipped']})
+    if limited or len(activities)<3 or local['status'] in ['unavailable','error','rate_limit','authentication_error','forbidden']:
+        trace.append({'tool':'activity_fallback','observation':'검색 한도 초과/오류 시 로컬 DB 사용'})
     coverage = len(knowledge.col.get(where={'station': best['station']})['ids'])
     trace.append({'tool': 'local_activity_search', 'observation': f'폴백용 저장 장소 {coverage}개'})
     trace.append({'tool': 'check_evidence', 'observation': '자료 출처·조회일 제시. 현재 영업 및 예산 충족은 미확인'})
     return {'status': 'ok', 'request': req, 'meeting': best, 'ranking': feasible[:5],
-            'alternatives': alternatives, 'saved': saved, 'naver':naver, 'activities': activities, 'place_count': coverage, 'trace': trace,
+            'alternatives': alternatives, 'saved': saved, 'naver':local, 'activities': activities, 'place_count': coverage, 'trace': trace,
             'plan': ' → '.join(c+': '+(saved[c][0]['name'] if saved[c] else '저장 자료 없음') for c in req['categories']), 'travel_basis': NETWORK['basis']}
 
 

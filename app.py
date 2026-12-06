@@ -111,6 +111,12 @@ if 'result' in st.session_state:
         for p in r['activities']:
             st.markdown('**'+p['name']+'**')
             st.write(p.get('feature', ''))
+            blog=p.get('blog',{})
+            for post in blog.get('posts',[]):
+                st.write(post.get('summary') or post.get('title',''))
+                st.caption((post.get('blogger') or '네이버 블로그')+' · '+post.get('date',''))
+                if post.get('url'): st.link_button('블로그 후기 보기',post['url'])
+            if blog.get('status')=='database_fallback': st.caption('검색 한도 초과 또는 실패로 저장 DB에서 추천했습니다.')
             st.caption(p['category']+' · '+p['verification_status'])
             blog=p.get('blog',{})
             for post in blog.get('posts',[]):
