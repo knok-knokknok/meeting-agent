@@ -112,6 +112,14 @@ if 'result' in st.session_state:
             st.markdown('**'+p['name']+'**')
             st.write(p.get('feature', ''))
             st.caption(p['category']+' · '+p['verification_status'])
+            blog=p.get('blog',{})
+            for post in blog.get('posts',[]):
+                st.write(post.get('summary') or post.get('title',''))
+                st.caption((post.get('blogger') or '네이버 블로그')+' · '+post.get('date',''))
+                if post.get('url'):
+                    st.link_button('블로그 후기 보기',post['url'])
+            if blog.get('status')=='database_fallback':
+                st.caption('네이버 검색 한도 초과 또는 검색 실패로 저장된 장소 데이터에서 추천했습니다.')
             st.link_button('주변의 비슷한 장소 찾기', 'https://search.naver.com/search.naver?'+agent.urlencode({'query':agent.station_label(p['station'])+' '+p['category']}))
             st.caption('출처 조회일: '+p.get('checked_at', '미확인')+' · 현재 운영 여부는 방문 전 확인')
             if p.get('source_url'):
@@ -132,10 +140,10 @@ if 'result' in st.session_state:
                 if p.get('source_url'):
                     st.link_button('확인한 참고 자료', p['source_url'])
         naver=r['naver']
-        with st.expander('네이버 검색 · 추가 장소 찾기', expanded=naver['status'] != 'unavailable'):
+        with st.expander('네이버 블로그 추가 검색', expanded=naver['status'] != 'unavailable'):
             if naver.get('message'):
                 st.info('저장된 장소 추천은 계속 이용할 수 있습니다. '+naver['message'])
-            for group in naver['groups']:
+            for group in naver.get('groups',[]):
                 st.write(group['query'])
                 if group.get('places'):
                     st.dataframe([{'장소명':p['name'],'업종':p['category'],'주소':p['address'],'업체 링크':p['url']} for p in group['places']],hide_index=True,

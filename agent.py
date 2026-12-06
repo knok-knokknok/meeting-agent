@@ -27,9 +27,17 @@ MODEL = os.getenv('OPENAI_MODEL', '')
 DIM = 384
 NAVER_LOCAL_APIS = {
     'hub': ('https://naverapihub.apigw.ntruss.com/search/v1/local',
-            'X-NCP-APIGW-API-KEY-ID', 'X-NCP-APIGW-API-KEY'),
+            'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
+    'hub_blog': ('https://naverapihub.apigw.ntruss.com/search/v1/blog',
+                 'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
     'developers': ('https://openapi.naver.com/v1/search/local.json',
-                   'X-Naver-Client-Id', 'X-Naver-Client-Secret'),
+                   'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
+}
+NAVER_BLOG_APIS = {
+    'hub': ('https://naverapihub.apigw.ntruss.com/search/v1/blog',
+            'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
+    'developers': ('https://openapi.naver.com/v1/search/blog.json',
+                   'hrs1ecwbfc', 'jUTD93Zq0nHguJpjsutjCPXYQoQSInDQlPuAsJIE'),
 }
 
 
@@ -336,6 +344,41 @@ def _naver_local_places(query, provider, client_id, client_secret):
     return places
 
 
+def _naver_blog_posts(query, provider, client_id, client_secret, limit=3):
+    endpoint, id_header, secret_header = NAVER_BLOG_APIS[provider]
+    params = urlencode({'query': query, 'display': limit, 'sort': 'date'})
+    req = Request(f'{endpoint}?{params}', headers={'Accept': 'application/json'})
+    req.add_unredirected_header(id_header, client_id)
+    req.add_unredirected_header(secret_header, client_secret)
+    with urlopen(req, timeout=6) as response:
+        payload = json.load(response)
+    if not isinstance(payload, dict) or not isinstance(payload.get('items'), list):
+        raise ValueError('네이버 블로그 응답 형식이 올바르지 않습니다.')
+    return [{'title': _naver_text(p.get('title')), 'summary': _naver_text(p.get('description')),
+             'blogger': _naver_text(p.get('bloggername')), 'date': str(p.get('postdate') or ''),
+             'url': p.get('link') if str(p.get('link','')).startswith(('https://','http://')) else None}
+            for p in payload['items'] if isinstance(p,dict) and _naver_text(p.get('title'))]
+
+
+def naver_blog_search(query, client_id='', client_secret='', provider='hub'):
+    client_id, client_secret = str(client_id or '').strip(), str(client_secret or '').strip()
+    if not client_id or not client_secret:
+        return {'status':'unavailable','posts':[],'message':'네이버 API 키가 설정되지 않았습니다.'}
+    if provider not in NAVER_BLOG_APIS:
+        return {'status':'configuration_error','posts':[],'message':'네이버 검색 설정을 확인하세요.'}
+    try:
+        posts=_naver_blog_posts(query,provider,client_id,client_secret)
+        return {'status':'searched' if posts else 'empty','posts':posts}
+    except HTTPError as exc:
+        code=exc.code; exc.close()
+        status='rate_limit' if code==429 else 'authentication_error' if code==401 else 'forbidden' if code==403 else 'error'
+        return {'status':status,'posts':[],'message':f'네이버 블로그 검색 HTTP {code}'}
+    except (OSError,HTTPException):
+        return {'status':'connection_error','posts':[],'message':'네이버에 연결하지 못했습니다.'}
+    except (ValueError,TypeError):
+        return {'status':'error','posts':[],'message':'네이버 블로그 응답을 처리하지 못했습니다.'}
+
+
 def naver_local_search(station, categories, client_id='', client_secret='', provider='hub'):
     client_id = str(client_id or '').strip()
     client_secret = str(client_secret or '').strip()
@@ -404,21 +447,38 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     trace.append({'tool': 'nearby_stations', 'observation': '2역 이내도 이동 기준으로 비교. 활동 목록으로 자동 변경하지 않음'})
     saved = {c: knowledge.search(best['station'], c, text) for c in req['categories']}
     trace.append({'tool': 'chroma_search', 'observation': {c: len(v) for c, v in saved.items()}})
-    # 네이버/웹 API를 호출하지 않고 Chroma에 저장한 지역 특징 활동도 함께 제시한다.
-    pool = knowledge.search(best['station'], None, text, limit=100)
-    activities, seen, deferred = [], set(), []
+    # 요청 시 블로그에서 새 장소 후보를 찾고, 실패/한도 초과면 로컬 DB로 폴백.
+    pool=knowledge.search(best['station'],None,text,limit=100)
+    db_activities=[];seen=set();deferred=[]
     for place in pool:
         signature=tuple(c for c in ['식당','카페','술집','놀거리'] if place.get('tag_'+c))
-        if signature in seen:
-            deferred.append(place)
-        else:
-            activities.append(place)
-            seen.add(signature)
-    activities=(activities+deferred)[:3]
-    naver=naver_local_search(best['station'],req['categories'],naver_client_id,naver_client_secret,naver_provider)
-    trace.append({'tool':'naver_local_search','observation':naver['status']})
+        (deferred if signature in seen else db_activities).append(place);seen.add(signature)
+    db_activities=(db_activities+deferred)[:3]
+    area={'양평_5호선':'서울 영등포구 양평역','양평_경의중앙선':'경기도 양평군 양평역','신촌_2호선':'서울 신촌역','신촌_경의중앙선':'서울 신촌기차역'}.get(best['station'],station_label(best['station']))
+    activities=[];blog_status=[];limited=False
+    for category in req['categories']:
+        if limited:break
+        found=naver_blog_search(f'{area} {category} 추천 장소 후기',naver_client_id,naver_client_secret,naver_provider)
+        blog_status.append(found['status'])
+        if found['status']=='rate_limit':limited=True
+        for post in found.get('posts',[]):
+            activities.append({'id':'blog_'+hashlib.sha1((post.get('url') or post['title']).encode()).hexdigest()[:12],
+                'place_id':'','name':post['title'],'station':best['station'],'category':category,
+                'feature':post.get('summary',''),'source_url':post.get('url'),'verification_status':'네이버 블로그 검색 결과; 실제 장소·영업 여부는 방문 전 확인',
+                'checked_at':datetime.now(ZoneInfo('Asia/Seoul')).date().isoformat(),'blog':{'status':'searched','posts':[post]}})
+            if len(activities)>=3:break
+    if len(activities)<3:
+        for place in db_activities:
+            if len(activities)>=3:break
+            activities.append(dict(place,blog={'status':'database_fallback','posts':[]}))
+    activities=activities[:3]
+    trace.append({'tool':'naver_blog_search','observation':blog_status or ['unavailable']})
+    if limited or len(activities)<3 or not blog_status or all(x in ['unavailable','error','configuration_error'] for x in blog_status):
+        trace.append({'tool':'activity_fallback','observation':'네이버 한도 초과 또는 검색 불가. 로컬 DB 장소로 추천 보완'})
+    naver={'status':'skipped','groups':[]}
+    trace.append({'tool':'naver_local_search','observation':'블로그 추천에 통합'})
     coverage = len(knowledge.col.get(where={'station': best['station']})['ids'])
-    trace.append({'tool': 'local_activity_search', 'observation': f'저장 장소 {coverage}개; 로컬 검색 완료'})
+    trace.append({'tool': 'local_activity_search', 'observation': f'폴백용 저장 장소 {coverage}개'})
     trace.append({'tool': 'check_evidence', 'observation': '자료 출처·조회일 제시. 현재 영업 및 예산 충족은 미확인'})
     return {'status': 'ok', 'request': req, 'meeting': best, 'ranking': feasible[:5],
             'alternatives': alternatives, 'saved': saved, 'naver':naver, 'activities': activities, 'place_count': coverage, 'trace': trace,
