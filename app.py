@@ -4,7 +4,13 @@ import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import streamlit as st
-import agent
+try:
+    import agent
+except FileNotFoundError as exc:
+    if os.path.basename(exc.filename or '') != 'network.json':
+        raise
+    st.error('노선 파일 data/network.json이 필요합니다. 원래 프로젝트의 data 폴더를 app.py와 같은 위치에 두세요.')
+    st.stop()
 
 def secret(name, default=''):
     try:
@@ -14,15 +20,31 @@ def secret(name, default=''):
 
 st.set_page_config(page_title='우리 어디서 볼까?', page_icon='🚉', layout='wide')
 st.title('우리 어디서 볼까?')
-st.caption('출발역은 이동 기준으로 비교하고, 선정 역의 활동은 ChromaDB와 웹에서 찾습니다.')
+st.caption('출발역은 이동시간으로 비교하고, 만남 역 주변의 장소는 저장 목록과 네이버에서 찾습니다.')
 
 with st.sidebar:
     st.header('연결 설정')
+    st.subheader('네이버 지역 검색')
+    provider_names = {'hub': 'NAVER API HUB', 'developers': '네이버 개발자센터 (기존 키)'}
+    naver_provider = secret('NAVER_SEARCH_PROVIDER', os.getenv('NAVER_SEARCH_PROVIDER', 'hub'))
+    naver_id = str(secret('NAVER_CLIENT_ID', os.getenv('NAVER_CLIENT_ID', '')) or '').strip()
+    naver_secret = str(secret('NAVER_CLIENT_SECRET', os.getenv('NAVER_CLIENT_SECRET', '')) or '').strip()
+    if naver_id and naver_secret:
+        st.caption(f"서버에 설정한 {provider_names.get(naver_provider, '네이버')} 키를 사용합니다.")
+    else:
+        naver_provider = st.selectbox('네이버 키 발급처', list(provider_names),
+                                      index=1 if naver_provider == 'developers' else 0,
+                                      format_func=provider_names.get)
+        naver_id = st.text_input('네이버 Client ID', type='password')
+        naver_secret = st.text_input('네이버 Client Secret', type='password')
+        st.caption('키 두 개를 입력하면 앱에서 장소를 조회합니다. 키 없이도 네이버에서 직접 검색할 수 있습니다.')
+
+    st.subheader('OpenAI 입력 해석·추가 웹 검색 (선택)')
     key = st.text_input('OpenAI API 키', type='password', value=secret('OPENAI_API_KEY', os.getenv('OPENAI_API_KEY', '')))
     model = st.text_input('모델', value=secret('OPENAI_MODEL', os.getenv('OPENAI_MODEL', agent.MODEL)))
     base_url = st.text_input('API 주소 (외부 발급 키에 필요한 경우)', value=secret('OPENAI_BASE_URL', os.getenv('OPENAI_BASE_URL', '')))
     st.caption('일반 OpenAI 키는 API 주소를 비워두세요. 외부 발급 키는 발급처의 /v1 주소와 모델 지원을 확인하세요.')
-    st.caption('키는 서버 파일·ChromaDB에 저장하지 않습니다. 웹 검색에는 발급처의 권한과 지원이 필요합니다.')
+    st.caption('추가 웹 검색은 선택한 모델과 발급처에서 지원해야 합니다.')
     with st.expander('지원 역 보기'):
         st.write(', '.join(agent.STATIONS))
     st.caption(f'지원 데이터: {len(agent.STATIONS)}개 역. 수도권 전체 노선을 모두 포함하지는 않습니다.')
@@ -51,10 +73,15 @@ if st.button('만남 장소 추천', type='primary'):
             if minutes <= 0:
                 raise ValueError('도착 시각은 출발 시각보다 뒤여야 합니다.')
             max_minutes = min(minutes, max_minutes) if max_minutes is not None else minutes
-        with st.spinner('이동 비교 → Chroma 검색 → 웹 검색 및 근거 확인 중…'):
+        with st.spinner('이동시간과 주변 장소를 조회하고 있습니다…'):
             knowledge = agent.Knowledge()
-            result = agent.run_agent(text, knowledge, key, model, base_url.strip() or None, max_minutes)
+            result = agent.run_agent(text, knowledge, key, model, base_url.strip() or None, max_minutes,
+                                     naver_client_id=naver_id, naver_client_secret=naver_secret,
+                                     naver_provider=naver_provider)
         st.session_state['result'] = result
+    except FileNotFoundError as exc:
+        st.error(f'프로젝트에 필요한 파일을 찾을 수 없습니다 ({os.path.basename(exc.filename or "")}). data 폴더를 확인하세요.')
+        st.session_state.pop('result', None)
     except ValueError as exc:
         st.error(str(exc))
         st.session_state.pop('result', None)
@@ -73,7 +100,7 @@ if 'result' in st.session_state:
     if r['status'] == 'no_feasible':
         st.info('현재 이동시간 자료에서 제한시간을 만족하는 역이 없습니다. 가까운 대안을 아래에서 비교하세요.')
     else:
-        st.subheader(r['meeting']['station']+'역에서 만나요')
+        st.subheader(agent.station_label(r['meeting']['station'])+'에서 만나요')
         st.write(f"예상 최장 이동 {r['meeting']['max']}분 · 참여자 간 편차 {r['meeting']['gap']}분")
         st.table([dict(참여자=i+1, 출발역=o, 이동시간_분=leg['minutes'], 환승횟수=leg['transfers'],
                        데이터=leg['basis'], 출처=leg['source'])
@@ -82,10 +109,34 @@ if 'result' in st.session_state:
         st.write(r['plan'])
         if req['budget'] is not None:
             st.caption(f"1인 예산 {req['budget']:,}원. 저장 목록에는 확인된 가격이 없어 예산 충족을 확정하지 않습니다.")
-        st.subheader('웹에서 찾은 장소·운영 참고 정보')
-        st.write(r['web']['text'])
-        for source in r['web']['sources']:
-            st.link_button(source['title'][:100], source['url'])
+        naver = r.get('naver')
+        if naver:
+            st.subheader('네이버 지역 검색 결과')
+            if 'message' in naver:
+                if naver['status'] == 'unavailable':
+                    st.info(naver['message'])
+                else:
+                    st.warning(naver['message'])
+            for group in naver['groups']:
+                if 'places' in group:
+                    st.write(group['query'])
+                    if group['places']:
+                        st.dataframe([{'장소명': p['name'], '업종': p['category'], '주소': p['address'],
+                                       '업체 링크': p['url']} for p in group['places']],
+                                     hide_index=True, column_config={'업체 링크': st.column_config.LinkColumn()})
+                    else:
+                        st.caption('이 검색어로 찾은 장소가 없습니다.')
+                if 'error' in group:
+                    st.warning(f"{group['query']} · {group['error']}")
+                st.link_button(f"네이버에서 {group['query']} 직접 검색", group['search_url'])
+            if any(g.get('places') for g in naver['groups']):
+                st.caption('영업 여부와 가격은 방문 전에 업체에 확인하세요.')
+
+        if r['web']['status'] != 'unavailable' or not naver:
+            st.subheader('추가 웹 검색 · 운영 참고 정보')
+            st.write(r['web']['text'])
+            for source in r['web']['sources']:
+                st.link_button(source['title'][:100], source['url'])
         with st.expander('내가 정리한 장소 · 영업 여부 미확인'):
             st.caption('이 목록은 만남 역 순위에 사용하지 않습니다. 웹 조사 결과에서 폐업 여부를 확인하세요.')
             for category, places in r['saved'].items():

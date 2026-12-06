@@ -5,6 +5,8 @@ from pathlib import Path
 from functools import lru_cache
 from collections import defaultdict
 from datetime import datetime
+from html import unescape
+from http.client import HTTPException
 from zoneinfo import ZoneInfo
 import argparse
 import csv
@@ -14,13 +16,21 @@ import json
 import math
 import os
 import re
-from urllib.parse import quote, urlparse
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
 NETWORK = json.loads((ROOT / 'data/network.json').read_text(encoding='utf-8'))
 STATIONS = sorted({n['station'] for n in NETWORK['nodes']})
 MODEL = os.getenv('OPENAI_MODEL', 'gpt-6.1-terra')
 DIM = 384
+NAVER_LOCAL_APIS = {
+    'hub': ('https://naverapihub.apigw.ntruss.com/search/v1/local',
+            'X-NCP-APIGW-API-KEY-ID', 'X-NCP-APIGW-API-KEY'),
+    'developers': ('https://openapi.naver.com/v1/search/local.json',
+                   'X-Naver-Client-Id', 'X-Naver-Client-Secret'),
+}
 
 
 def embed(text):
@@ -212,10 +222,95 @@ def parse(text, key='', model=MODEL, base_url=None):
     return request, note
 
 
+def station_label(station):
+    return station if station.endswith('역') else station + '역'
+
+
+def _naver_text(value):
+    if not isinstance(value, str):
+        return ''
+    return unescape(re.sub(r'</?b>', '', value, flags=re.IGNORECASE)).strip()
+
+
+def _naver_local_places(query, provider, client_id, client_secret):
+    endpoint, id_header, secret_header = NAVER_LOCAL_APIS[provider]
+    params = urlencode({'query': query, 'display': 5})
+    req = Request(f'{endpoint}?{params}', headers={'Accept': 'application/json'})
+    req.add_unredirected_header(id_header, client_id)
+    req.add_unredirected_header(secret_header, client_secret)
+    with urlopen(req, timeout=6) as response:
+        payload = json.load(response)
+    if not isinstance(payload, dict) or not isinstance(payload.get('items'), list):
+        raise ValueError('네이버 응답에 items 배열이 없습니다.')
+
+    places = []
+    for item in payload['items']:
+        if not isinstance(item, dict):
+            continue
+        name = _naver_text(item.get('title'))
+        if not name:
+            continue
+        link = _naver_text(item.get('link'))
+        places.append({
+            'name': name,
+            'category': _naver_text(item.get('category')),
+            'address': _naver_text(item.get('roadAddress')) or _naver_text(item.get('address')),
+            'url': link if link.startswith(('https://', 'http://')) else None,
+        })
+    if payload['items'] and not places:
+        raise ValueError('네이버 응답에서 장소 이름을 읽을 수 없습니다.')
+    return places
+
+
+def naver_local_search(station, categories, client_id='', client_secret='', provider='hub'):
+    client_id = str(client_id or '').strip()
+    client_secret = str(client_secret or '').strip()
+    groups = []
+    for category in dict.fromkeys(categories):
+        query = f'{station_label(station)} {category}'
+        params = urlencode({'query': query})
+        groups.append({'query': query, 'search_url': f'https://search.naver.com/search.naver?{params}'})
+    result = {'status': 'unavailable', 'groups': groups}
+    if not client_id or not client_secret:
+        result['message'] = '네이버 자동 검색에는 Client ID와 Client Secret이 모두 필요합니다. 아래 링크로 직접 검색할 수 있습니다.'
+        return result
+    if provider not in NAVER_LOCAL_APIS:
+        result.update(status='configuration_error', message='네이버 키 발급처 설정을 확인하세요 (hub 또는 developers).')
+        return result
+
+    for group in groups:
+        try:
+            group['places'] = _naver_local_places(group['query'], provider, client_id, client_secret)
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            common_errors = {
+                401: ('authentication_error', '키 발급처, Client ID·Secret 쌍과 지역 검색 사용 설정을 확인하세요.'),
+                403: ('forbidden', '발급처에서 이 앱의 지역 검색 권한과 호출 제한 설정을 확인하세요.'),
+                429: ('rate_limit', '호출 한도를 확인한 뒤 다시 시도하세요.'),
+            }
+            if code in common_errors:
+                status, detail = common_errors[code]
+                result['status'] = 'partial' if any('places' in g for g in groups) else status
+                result['message'] = f'네이버 검색이 중단됐습니다 (HTTP {code}). {detail}'
+                return result
+            group['error'] = f'네이버 지역 검색에서 HTTP {code} 오류를 반환했습니다.'
+        except (OSError, HTTPException):
+            group['error'] = '네이버에 연결하지 못했습니다. 네트워크 상태를 확인한 뒤 다시 시도하세요.'
+        except ValueError:
+            group['error'] = '네이버 지역 검색 응답 형식을 확인할 수 없습니다.'
+
+    completed = [g['places'] for g in groups if 'places' in g]
+    if len(completed) < len(groups):
+        result['status'] = 'partial' if completed else 'error'
+    else:
+        result['status'] = 'searched' if any(completed) else 'empty'
+    return result
+
+
 def web_search(station, request, saved, key, model, base_url=None):
-    links = [{'title': station+' '+c+' 네이버 검색', 'url': 'https://search.naver.com/search.naver?query='+quote(station+'역 '+c)} for c in request['categories']]
     if not key:
-        return {'status': 'unavailable', 'text': 'API 키가 없어 웹 검색을 실행하지 않았습니다.', 'sources': links}
+        return {'status': 'unavailable', 'text': 'OpenAI 키가 없어 추가 웹 검색을 건너뛰었습니다.', 'sources': []}
     prompt = json.dumps({'station': station, 'request': request, 'saved_places': saved,
                          'today': datetime.now(ZoneInfo('Asia/Seoul')).date().isoformat()}, ensure_ascii=False)
     try:
@@ -228,16 +323,16 @@ def web_search(station, request, saved, key, model, base_url=None):
                           '명시적 폐업 근거가 있는 곳은 추천에서 제외하고 별도 설명. 가격 미확인이면 예산 충족 단정 금지. '
                           '역은 변경하지 말고 출처 인용을 포함하라.'), input=prompt)
         payload = response.model_dump()
-        sources = []
+        sources = {}
         for item in payload.get('output', []):
             for content in item.get('content', []):
                 for ann in content.get('annotations', []):
                     if ann.get('type') == 'url_citation' and urlparse(ann.get('url', '')).scheme in ('http', 'https'):
-                        sources.append({'title': ann.get('title', '출처'), 'url': ann['url']})
+                        sources.setdefault(ann['url'], {'title': ann.get('title') or '출처', 'url': ann['url']})
         searched = any(i.get('type') == 'web_search_call' for i in payload.get('output', []))
         if not searched or not sources:
-            return {'status': 'unverified', 'text': '검증 가능한 웹 검색 출처를 확보하지 못했습니다.', 'sources': links}
-        return {'status': 'searched', 'text': response.output_text, 'sources': sources,
+            return {'status': 'unverified', 'text': '검증 가능한 웹 검색 출처를 확보하지 못했습니다.', 'sources': []}
+        return {'status': 'searched', 'text': response.output_text, 'sources': list(sources.values()),
                 'checked_at': datetime.now(ZoneInfo('Asia/Seoul')).isoformat()}
     except Exception as exc:
         # 분류는 예외 타입과 HTTP 상태 우선. 일반 문구의 'permission' 등으로
@@ -245,9 +340,9 @@ def web_search(station, request, saved, key, model, base_url=None):
         try:
             import openai
             if isinstance(exc, openai.AuthenticationError):
-                return {'status': 'authentication_error', 'text': 'API 키 인증에 실패했습니다. 키가 유효한지 확인하세요.', 'sources': links}
+                return {'status': 'authentication_error', 'text': 'API 키 인증에 실패했습니다. 키가 유효한지 확인하세요.', 'sources': []}
             if isinstance(exc, openai.RateLimitError):
-                return {'status': 'rate_limit', 'text': 'API 사용 한도 또는 결제 한도에 도달했습니다. 발급처의 사용량을 확인하세요.', 'sources': links}
+                return {'status': 'rate_limit', 'text': 'API 사용 한도 또는 결제 한도에 도달했습니다. 발급처의 사용량을 확인하세요.', 'sources': []}
             if isinstance(exc, openai.APIStatusError):
                 code = exc.status_code
                 body = getattr(exc, 'body', None)
@@ -255,22 +350,23 @@ def web_search(station, request, saved, key, model, base_url=None):
                 err_code = str(error.get('code', '')).lower() if isinstance(error, dict) else ''
                 err_type = str(error.get('type', '')).lower() if isinstance(error, dict) else ''
                 if code == 403 and any(x in err_code + ' ' + err_type for x in ('tool_disabled', 'hosted_tool_disabled', 'web_search_disabled')):
-                    return {'status': 'tool_disabled', 'text': 'API 제공 조직에서 웹 검색 도구를 비활성화했다고 응답했습니다. 해당 키의 조직 설정을 확인하세요.', 'sources': links}
+                    return {'status': 'tool_disabled', 'text': 'API 제공 조직에서 웹 검색 도구를 비활성화했다고 응답했습니다. 해당 키의 조직 설정을 확인하세요.', 'sources': []}
                 if code == 401:
-                    return {'status': 'authentication_error', 'text': 'API 키 인증에 실패했습니다. 키가 유효한지 확인하세요.', 'sources': links}
+                    return {'status': 'authentication_error', 'text': 'API 키 인증에 실패했습니다. 키가 유효한지 확인하세요.', 'sources': []}
                 if code == 403:
-                    return {'status': 'forbidden', 'text': 'API 제공처가 요청을 거부했습니다. 키 권한, 프로젝트, API 제공 주소를 확인하세요.', 'sources': links}
+                    return {'status': 'forbidden', 'text': 'API 제공처가 요청을 거부했습니다. 키 권한, 프로젝트, API 제공 주소를 확인하세요.', 'sources': []}
                 if code == 400:
-                    return {'status': 'bad_request', 'text': 'API가 웹 검색 요청을 받아들이지 않았습니다. 모델과 API 주소가 Responses API의 web_search를 지원하는지 확인하세요.', 'sources': links}
-                return {'status': 'api_error', 'text': f'웹 검색 API가 HTTP {code} 오류를 반환했습니다. API 제공처와 모델 설정을 확인하세요.', 'sources': links}
+                    return {'status': 'bad_request', 'text': 'API가 웹 검색 요청을 받아들이지 않았습니다. 모델과 API 주소가 Responses API의 web_search를 지원하는지 확인하세요.', 'sources': []}
+                return {'status': 'api_error', 'text': f'웹 검색 API가 HTTP {code} 오류를 반환했습니다. API 제공처와 모델 설정을 확인하세요.', 'sources': []}
             if isinstance(exc, (openai.APIConnectionError, TimeoutError)):
-                return {'status': 'connection_error', 'text': 'API 서버에 연결하지 못했습니다. 인터넷 연결과 API 주소를 확인하세요.', 'sources': links}
+                return {'status': 'connection_error', 'text': 'API 서버에 연결하지 못했습니다. 인터넷 연결과 API 주소를 확인하세요.', 'sources': []}
         except ImportError:
             pass
-        return {'status': 'unexpected_error', 'text': '예상하지 못한 오류로 웹 검색을 완료하지 못했습니다. 앱 관리자 로그에서 오류 종류를 확인하세요.', 'sources': links}
+        return {'status': 'unexpected_error', 'text': '예상하지 못한 오류로 웹 검색을 완료하지 못했습니다. 앱 관리자 로그에서 오류 종류를 확인하세요.', 'sources': []}
 
 
-def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=None, budget=None):
+def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=None, budget=None,
+              *, naver_client_id='', naver_client_secret='', naver_provider='hub'):
     trace = []
     req, note = parse(text, key, model, base_url)
     trace.append({'tool': 'parse_request', 'observation': note})
@@ -290,11 +386,13 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     saved = {c: knowledge.search(best['station'], c, text) for c in req['categories']}
     trace.append({'tool': 'chroma_search', 'observation': {c: len(v) for c, v in saved.items()}})
     # 목록 유무와 관계없이 선정 역 검색. 검색 실패 시 역을 바꾸지 않는다.
+    naver = naver_local_search(best['station'], req['categories'], naver_client_id, naver_client_secret, naver_provider)
+    trace.append({'tool': 'naver_local_search', 'observation': naver['status']})
     web = web_search(best['station'], req, saved, key, model, base_url)
     trace.append({'tool': 'web_search_and_verify', 'observation': web['status']})
     trace.append({'tool': 'check_evidence', 'observation': '저장 DB 가격·영업 미확인; 웹 출처를 따로 제시. 예산 충족은 확정하지 않음'})
     return {'status': 'ok', 'request': req, 'meeting': best, 'ranking': feasible[:5],
-            'alternatives': alternatives, 'saved': saved, 'web': web, 'trace': trace,
+            'alternatives': alternatives, 'saved': saved, 'naver': naver, 'web': web, 'trace': trace,
             'plan': ' → '.join(req['categories']), 'travel_basis': NETWORK['basis']}
 
 
@@ -308,4 +406,7 @@ if __name__ == '__main__':
         print(f'ChromaDB 준비 완료: {knowledge.col.count()}개 장소 문서')
     else:
         print(json.dumps(run_agent(args.text, knowledge, os.getenv('OPENAI_API_KEY', ''),
-                                   base_url=os.getenv('OPENAI_BASE_URL') or None), ensure_ascii=False, indent=2))
+                                   base_url=os.getenv('OPENAI_BASE_URL') or None,
+                                   naver_client_id=os.getenv('NAVER_CLIENT_ID', ''),
+                                   naver_client_secret=os.getenv('NAVER_CLIENT_SECRET', ''),
+                                   naver_provider=os.getenv('NAVER_SEARCH_PROVIDER', 'hub')), ensure_ascii=False, indent=2))
