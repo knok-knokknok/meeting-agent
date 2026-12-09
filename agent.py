@@ -439,6 +439,11 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     feasible = [r for r in ranking if r['feasible']]
     if not feasible:
         return {'status': 'no_feasible', 'request': req, 'ranking': ranking[:5], 'trace': trace}
+    if '카페' in req['categories']:
+        eligible=[r for r in feasible if knowledge.search(r['station'],'카페',text,limit=1)]
+        if not eligible:
+            return {'status':'no_cafe','request':req,'ranking':feasible[:5],'trace':trace}
+        feasible=eligible
     best = feasible[0]
     neighbors = nearby(best['station'])
     alternatives = [dict(r, stops=neighbors[r['station']]) for r in feasible if r['station'] in neighbors][:5]
@@ -451,10 +456,15 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     activities=[];blog_status=[];limited=False
     if local['status'] in ['searched','partial']:
         for group in local['groups']:
-            for candidate in group.get('places',[]):
+            for candidate in group.get('places',[])[:1]:
                 if len(activities)>=3: break
                 query=f"{area} {candidate['name']} 후기"
                 result=naver_blog_search(query,naver_client_id,naver_client_secret,naver_provider)
+                posts=[];urls=set()
+                for post in result.get('posts',[]):
+                    if post.get('url') and post['url'] not in urls:
+                        urls.add(post['url']);posts.append(post)
+                result['posts']=posts[:2]
                 blog_status.append(result['status'])
                 if result['status']=='rate_limit': limited=True
                 activities.append({'id':'naver_'+hashlib.sha1((candidate['name']+candidate.get('address','')).encode()).hexdigest()[:12],
