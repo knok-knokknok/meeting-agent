@@ -45,6 +45,9 @@ with left:
                         int(limit) if use_limit else None,naver_client_id=setting('NAVER_CLIENT_ID'),
                         naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'))
                     st.session_state['result']=result
+                    st.session_state['submitted_text']=text
+                    st.session_state['submitted_limit']=int(limit) if use_limit else None
+                    st.session_state.pop('selected_station',None)
             except Exception:
                 st.error('입력한 출발역과 실행 환경 설정을 확인해 주세요.')
         r=st.session_state.get('result')
@@ -63,7 +66,26 @@ with right:
     elif r['status']=='no_cafe':
         st.info('제한시간을 만족하는 역에서 카페 자료를 찾지 못했습니다. 저장 자료가 없다는 뜻이며 실제 카페가 없다는 뜻은 아닙니다. 시간을 늘려 다시 검색해 주세요.')
     else:
+        choices=r.get('choices', [r['meeting']])
+        names=[x['station'] for x in choices]
+        current=r['meeting']['station']
+        if current not in names: names.insert(0,current)
+        selected=st.radio('추천역과 대안',names,index=names.index(current),horizontal=True,
+                          format_func=lambda x: agent.station_label(x),key='selected_station')
+        if selected != current:
+            try:
+                with st.spinner('선택한 역의 장소를 찾고 있어요…'):
+                    r=agent.run_agent(st.session_state['submitted_text'],load_knowledge((agent.ROOT/'data/places_source.csv').stat().st_mtime_ns),
+                        setting('OPENAI_API_KEY'),setting('OPENAI_MODEL'),setting('OPENAI_BASE_URL') or None,
+                        st.session_state['submitted_limit'],naver_client_id=setting('NAVER_CLIENT_ID'),
+                        naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'),selected_station=selected)
+                    st.session_state['result']=r
+                    req=r['request']
+            except Exception:
+                st.error('선택한 역 정보를 불러오지 못했습니다. 다시 시도해 주세요.')
         meeting=r['meeting'];st.success(agent.station_label(meeting['station'])+'에서 만나요!')
+        if r.get('base_station') != meeting['station'] and '카페' in req['categories']:
+            st.caption('기준 역에 카페 자료가 부족해 카페 자료가 있는 후보 역을 보여드립니다.')
         st.caption(f"평균 {meeting['mean']}분 · 최대 {meeting['max']}분 · 시간 차이 {meeting['gap']}분")
         with st.container(border=True):
             st.subheader('참여자별 이동 시간')

@@ -425,7 +425,7 @@ def naver_local_search(station, categories, client_id='', client_secret='', prov
 
 
 def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=None, budget=None,
-              *, naver_client_id='', naver_client_secret='', naver_provider='hub'):
+              *, naver_client_id='', naver_client_secret='', naver_provider='hub', selected_station=None):
     trace = []
     req, note = parse(text, key, model, base_url)
     trace.append({'tool': 'parse_request', 'observation': note})
@@ -439,14 +439,22 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     feasible = [r for r in ranking if r['feasible']]
     if not feasible:
         return {'status': 'no_feasible', 'request': req, 'ranking': ranking[:5], 'trace': trace}
+    base=feasible[0]
+    nearby_base=nearby(base['station'])
     if '카페' in req['categories']:
         eligible=[r for r in feasible if knowledge.search(r['station'],'카페',text,limit=1)]
         if not eligible:
             return {'status':'no_cafe','request':req,'ranking':feasible[:5],'trace':trace}
-        feasible=eligible
-    best = feasible[0]
-    neighbors = nearby(best['station'])
-    alternatives = [dict(r, stops=neighbors[r['station']]) for r in feasible if r['station'] in neighbors][:5]
+        near=[r for r in eligible if r['station']==base['station'] or r['station'] in nearby_base]
+        # 우선 2역 이내에서 시간 순위를 유지하고, 없으면 더 넓은 범위를 사용한다.
+        eligible=near + [r for r in eligible if r not in near]
+    else:
+        eligible=feasible
+    best=next((r for r in eligible if r['station']==selected_station),eligible[0])
+    neighbors=nearby(best['station'])
+    alternatives=[dict(r,stops=neighbors.get(r['station'])) for r in eligible if r['station']!=best['station']][:2]
+    choices=eligible[:3]
+    if best['station'] not in [r['station'] for r in choices]: choices=[best]+choices[:2]
     trace.append({'tool': 'nearby_stations', 'observation': '2역 이내도 이동 기준으로 비교. 활동 목록으로 자동 변경하지 않음'})
     saved = {c: knowledge.search(best['station'], c, text) for c in req['categories']}
     trace.append({'tool': 'chroma_search', 'observation': {c: len(v) for c, v in saved.items()}})
@@ -495,7 +503,7 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     trace.append({'tool': 'local_activity_search', 'observation': f'폴백용 저장 장소 {coverage}개'})
     trace.append({'tool': 'check_evidence', 'observation': '자료 출처·조회일 제시. 현재 영업 및 예산 충족은 미확인'})
     return {'status': 'ok', 'request': req, 'meeting': best, 'ranking': feasible[:5],
-            'alternatives': alternatives, 'saved': saved, 'naver':local, 'activities': activities, 'place_count': coverage, 'trace': trace,
+            'alternatives': alternatives, 'choices': choices, 'base_station':base['station'], 'saved': saved, 'naver':local, 'activities': activities, 'place_count': coverage, 'trace': trace,
             'plan': ' → '.join(c+': '+(saved[c][0]['name'] if saved[c] else '저장 자료 없음') for c in req['categories']), 'travel_basis': NETWORK['basis']}
 
 
