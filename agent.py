@@ -377,15 +377,15 @@ def naver_blog_search(query, client_id='', client_secret='', provider='hub'):
         return {'status':'error','posts':[],'message':'네이버 블로그 응답을 처리하지 못했습니다.'}
 
 
-def naver_local_search(station, categories, client_id='', client_secret='', provider='hub'):
+def naver_local_search(station, categories, client_id='', client_secret='', provider='hub', query_terms=None):
     client_id = str(client_id or '').strip()
     client_secret = str(client_secret or '').strip()
     groups = []
     for category in dict.fromkeys(categories):
         area={'양평_5호선':'서울 영등포구 양평역','양평_경의중앙선':'경기도 양평군 양평역','신촌_2호선':'서울 신촌역','신촌_경의중앙선':'서울 신촌기차역'}.get(station,station_label(station))
-        query = f'{area} {category}'
+        query = f'{area} {(query_terms or {}).get(category, category)}'
         params = urlencode({'query': query})
-        groups.append({'query': query, 'search_url': f'https://search.naver.com/search.naver?{params}'})
+        groups.append({'category':category, 'query': query, 'search_url': f'https://search.naver.com/search.naver?{params}'})
     result = {'status': 'unavailable', 'groups': groups}
     if not client_id or not client_secret:
         result['message'] = '네이버 자동 검색에는 Client ID와 Client Secret이 모두 필요합니다. 아래 링크로 직접 검색할 수 있습니다.'
@@ -440,71 +440,66 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     if not feasible:
         return {'status': 'no_feasible', 'request': req, 'ranking': ranking[:5], 'trace': trace}
     base=feasible[0]
-    nearby_base=nearby(base['station'])
-    if '카페' in req['categories']:
-        eligible=[r for r in feasible if knowledge.search(r['station'],'카페',text,limit=1)]
-        if not eligible:
-            return {'status':'no_cafe','request':req,'ranking':feasible[:5],'trace':trace}
-        near=[r for r in eligible if r['station']==base['station'] or r['station'] in nearby_base]
-        # 우선 2역 이내에서 시간 순위를 유지하고, 없으면 더 넓은 범위를 사용한다.
-        eligible=near + [r for r in eligible if r not in near]
-    else:
-        eligible=feasible
+    adjacent=nearby(base['station'])
+    candidates=[r for r in feasible if r['station']==base['station'] or r['station'] in adjacent]
+    query_terms={c:('산책 공원' if c=='놀거리' and '산책' in text else c) for c in req['categories']}
+    live={}; eligible=[];search_log=[]; api_failed=False
+    online=bool(str(naver_client_id or '').strip() and str(naver_client_secret or '').strip())
+    if online:
+        for row in candidates:
+            result=naver_local_search(row['station'],req['categories'],naver_client_id,naver_client_secret,naver_provider,query_terms=query_terms)
+            live[row['station']]=result
+            search_log.append({'station':row['station'],'status':result['status'],
+                'counts':{g['category']:len(g.get('places',[])) for g in result['groups']}})
+            # 모든 요청 활동에 결과가 있는 역만 추천한다. DB 유무는 사용하지 않는다.
+            if len(result['groups'])==len(req['categories']) and all(g.get('places') for g in result['groups']):
+                eligible.append(row)
+            if result['status'] not in ['searched','empty']:
+                api_failed=True
+                break
+    mode='naver_search'
+    if not online or (api_failed and not eligible):
+        mode='database_fallback'
+        eligible=[r for r in feasible if all(knowledge.search(r['station'],c,text,limit=1) for c in req['categories'])]
+        near=[r for r in eligible if r['station']==base['station'] or r['station'] in adjacent]
+        eligible=near+[r for r in eligible if r not in near]
+    trace.append({'tool':'candidate_activity_search','observation':search_log})
+    if not eligible:
+        return {'status':'no_activity','request':req,'ranking':candidates[:5], 'trace':trace,
+                'mode':mode,'message':'비교한 기준 역·주변 역에서 요청한 활동을 모두 충족하는 장소 자료를 확보하지 못했습니다. 다른 활동이나 이동시간으로 다시 검색해 주세요.'}
     best=next((r for r in eligible if r['station']==selected_station),eligible[0])
-    neighbors=nearby(best['station'])
-    alternatives=[dict(r,stops=neighbors.get(r['station'])) for r in eligible if r['station']!=best['station']][:2]
     choices=eligible[:3]
-    if best['station'] not in [r['station'] for r in choices]: choices=[best]+choices[:2]
-    trace.append({'tool': 'nearby_stations', 'observation': '2역 이내도 이동 기준으로 비교. 활동 목록으로 자동 변경하지 않음'})
-    saved = {c: knowledge.search(best['station'], c, text) for c in req['categories']}
-    trace.append({'tool': 'chroma_search', 'observation': {c: len(v) for c, v in saved.items()}})
-    # 검색 시 역+활동 종류로 상호 후보를 찾고, 각 상호의 블로그 후기를 근거로 제시한다.
-    area={'양평_5호선':'서울 영등포구 양평역','양평_경의중앙선':'경기도 양평군 양평역','신촌_2호선':'서울 신촌역','신촌_경의중앙선':'서울 신촌기차역'}.get(best['station'],station_label(best['station']))
-    local=naver_local_search(best['station'],req['categories'],naver_client_id,naver_client_secret,naver_provider)
-    activities=[];blog_status=[];limited=False
-    if local['status'] in ['searched','partial']:
-        for group in local['groups']:
-            for candidate in group.get('places',[])[:1]:
-                if len(activities)>=3: break
-                query=f"{area} {candidate['name']} 후기"
-                result=naver_blog_search(query,naver_client_id,naver_client_secret,naver_provider)
-                posts=[];urls=set()
-                for post in result.get('posts',[]):
-                    if post.get('url') and post['url'] not in urls:
-                        urls.add(post['url']);posts.append(post)
-                result['posts']=posts[:2]
-                blog_status.append(result['status'])
-                if result['status']=='rate_limit': limited=True
-                activities.append({'id':'naver_'+hashlib.sha1((candidate['name']+candidate.get('address','')).encode()).hexdigest()[:12],
-                    'place_id':'','name':candidate['name'],'station':best['station'],'category':candidate['category'] or group['query'],
-                    'feature':candidate.get('address','') or '네이버 장소 검색 결과', 'source_url':candidate.get('url'),
-                    'verification_status':'역과 활동 종류로 네이버 장소 검색; 블로그 후기 근거 연결',
-                    'checked_at':datetime.now(ZoneInfo('Asia/Seoul')).date().isoformat(),
-                    'blog':{'status':result['status'],'posts':result.get('posts',[])}})
-                if limited: break
-            if limited or len(activities)>=3: break
-    # 네이버 인증/한도/검색 실패 시 기존 사용자 조사 DB를 추천 후보로 사용한다.
-    if len(activities)<3:
-        pool=knowledge.search(best['station'],None,text,limit=100)
-        seen={x['name'].casefold() for x in activities};deferred=[]
+    if best not in choices: choices=[best]+choices[:2]
+    saved={c:knowledge.search(best['station'],c,text) for c in req['categories']}
+    activities=[];seen=set();blog_limited=api_failed;global_urls=set()
+    for category in req['categories']:
+        if mode=='naver_search':
+            group=next(g for g in live[best['station']]['groups'] if g['category']==category)
+            pool=[dict(p,id='naver_'+hashlib.sha1((p['name']+p.get('address','')).encode()).hexdigest()[:12],
+                station=best['station'],feature=p.get('address',''),source_url=p.get('url'),
+                activity_category=category,verification_status='네이버 장소 검색 결과') for p in group['places']]
+        else:
+            pool=[dict(p,activity_category=category) for p in saved[category]]
         for place in pool:
-            if place['name'].casefold() in seen: continue
-            (deferred if place.get('category') in [x['category'] for x in activities] else activities).append(place)
-            seen.add(place['name'].casefold())
-            if len(activities)>=3:break
-        activities=(activities+deferred)[:3]
-        for place in activities:
-            place.setdefault('blog',{'status':'database_fallback','posts':[]})
-    trace.append({'tool':'naver_local_search','observation':local['status']})
-    trace.append({'tool':'naver_blog_search','observation':blog_status or ['skipped']})
-    if limited or len(activities)<3 or local['status'] in ['unavailable','error','rate_limit','authentication_error','forbidden']:
-        trace.append({'tool':'activity_fallback','observation':'검색 한도 초과/오류 시 로컬 DB 사용'})
-    coverage = len(knowledge.col.get(where={'station': best['station']})['ids'])
-    trace.append({'tool': 'local_activity_search', 'observation': f'폴백용 저장 장소 {coverage}개'})
-    trace.append({'tool': 'check_evidence', 'observation': '자료 출처·조회일 제시. 현재 영업 및 예산 충족은 미확인'})
-    return {'status': 'ok', 'request': req, 'meeting': best, 'ranking': feasible[:5],
-            'alternatives': alternatives, 'choices': choices, 'base_station':base['station'], 'saved': saved, 'naver':local, 'activities': activities, 'place_count': coverage, 'trace': trace,
-            'plan': ' → '.join(c+': '+(saved[c][0]['name'] if saved[c] else '저장 자료 없음') for c in req['categories']), 'travel_basis': NETWORK['basis']}
+            identity=re.sub(r'\s+','',place['name']).casefold()
+            if identity in seen: continue
+            seen.add(identity)
+            posts=[];status='database_fallback' if mode=='database_fallback' else 'skipped'
+            if mode=='naver_search' and not blog_limited:
+                found=naver_blog_search(f"{station_label(best['station'])} {place['name']} 후기",naver_client_id,naver_client_secret,naver_provider)
+                status=found['status'];blog_limited=status in ['rate_limit','authentication_error','forbidden']
+                for post in found.get('posts',[]):
+                    if post.get('url') and post['url'] not in global_urls:
+                        global_urls.add(post['url']);posts.append(post)
+            activities.append(dict(place,blog={'status':status,'posts':posts[:2]}))
+            break
+    coverage=len(knowledge.col.get(where={'station':best['station']})['ids'])
+    return {'status':'ok','request':req,'meeting':best,'ranking':eligible[:5], 'choices':choices,
+        'base_station':base['station'],'mode':mode,'search_log':search_log,
+        'alternatives':[r for r in choices if r['station']!=best['station']],
+        'saved':saved,'naver':live.get(best['station'],{'status':'unavailable','groups':[]}),
+        'activities':activities,'place_count':coverage,'trace':trace,
+        'plan':' → '.join(p['activity_category']+': '+p['name'] for p in activities),'travel_basis':NETWORK['basis']}
 
 
 if __name__ == '__main__':

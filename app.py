@@ -45,6 +45,7 @@ with left:
                         int(limit) if use_limit else None,naver_client_id=setting('NAVER_CLIENT_ID'),
                         naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'))
                     st.session_state['result']=result
+                    st.session_state['station_cache']={result['meeting']['station']:result} if result.get('meeting') else {}
                     st.session_state['submitted_text']=text
                     st.session_state['submitted_limit']=int(limit) if use_limit else None
                     st.session_state.pop('selected_station',None)
@@ -63,8 +64,8 @@ with right:
         st.info('왼쪽에 출발역과 하고 싶은 활동을 입력해 주세요.')
     elif r['status']=='no_feasible':
         st.info('제한시간을 만족하는 역을 찾지 못했습니다. 시간을 늘려 다시 검색해 주세요.')
-    elif r['status']=='no_cafe':
-        st.info('제한시간을 만족하는 역에서 카페 자료를 찾지 못했습니다. 저장 자료가 없다는 뜻이며 실제 카페가 없다는 뜻은 아닙니다. 시간을 늘려 다시 검색해 주세요.')
+    elif r['status'] in ['no_cafe','no_activity']:
+        st.info(r.get('message','요청한 활동의 장소를 찾지 못했습니다. 조건을 바꾸어 다시 검색해 주세요.'))
     else:
         choices=r.get('choices', [r['meeting']])
         names=[x['station'] for x in choices]
@@ -75,17 +76,29 @@ with right:
         if selected != current:
             try:
                 with st.spinner('선택한 역의 장소를 찾고 있어요…'):
-                    r=agent.run_agent(st.session_state['submitted_text'],load_knowledge((agent.ROOT/'data/places_source.csv').stat().st_mtime_ns),
-                        setting('OPENAI_API_KEY'),setting('OPENAI_MODEL'),setting('OPENAI_BASE_URL') or None,
-                        st.session_state['submitted_limit'],naver_client_id=setting('NAVER_CLIENT_ID'),
-                        naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'),selected_station=selected)
-                    st.session_state['result']=r
-                    req=r['request']
+                    cache=st.session_state.setdefault('station_cache',{})
+                    if selected in cache:
+                        updated=cache[selected]
+                    else:
+                        updated=agent.run_agent(st.session_state['submitted_text'],load_knowledge((agent.ROOT/'data/places_source.csv').stat().st_mtime_ns),
+                            setting('OPENAI_API_KEY'),setting('OPENAI_MODEL'),setting('OPENAI_BASE_URL') or None,
+                            st.session_state['submitted_limit'],naver_client_id=setting('NAVER_CLIENT_ID'),
+                            naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'),selected_station=selected)
+                    if updated.get('status')=='ok' and updated['meeting']['station']==selected:
+                        updated['choices']=choices
+                        cache[selected]=updated
+                        r=updated
+                        st.session_state['result']=r
+                        req=r['request']
+                    else:
+                        st.warning('선택한 역의 활동 검색을 완료하지 못해 이전 결과를 유지합니다. 다시 추천받기를 눌러 갱신하세요.')
             except Exception:
                 st.error('선택한 역 정보를 불러오지 못했습니다. 다시 시도해 주세요.')
         meeting=r['meeting'];st.success(agent.station_label(meeting['station'])+'에서 만나요!')
-        if r.get('base_station') != meeting['station'] and '카페' in req['categories']:
-            st.caption('기준 역에 카페 자료가 부족해 카페 자료가 있는 후보 역을 보여드립니다.')
+        if r.get('mode')=='naver_search':
+            st.caption('기준 역과 2역 이내 주변 역 중 요청한 활동 모두에 네이버 검색 결과가 있는 역입니다.')
+        else:
+            st.caption('네이버 검색을 사용할 수 없어 저장 DB에서 활동 자료가 있는 역을 추천했습니다.')
         st.caption(f"평균 {meeting['mean']}분 · 최대 {meeting['max']}분 · 시간 차이 {meeting['gap']}분")
         with st.container(border=True):
             st.subheader('참여자별 이동 시간')
@@ -107,4 +120,6 @@ with right:
             if not r['activities']: st.info('장소 자료를 찾지 못했습니다.')
         with st.expander('다른 후보 역 비교'):
             st.table([{'역':x['station'],'평균(분)':x['mean'],'최대(분)':x['max'],'편차(분)':x['gap']} for x in r['ranking']])
-        st.caption('카페 요청 시 저장된 카페 자료가 있는 역을 우선합니다. 운영 상태는 별도 확인이 필요합니다.')
+        st.caption('검색 결과는 역 주변 연관성을 바탕으로 하며 실제 도보 거리·운영 상태는 별도 확인이 필요합니다.')
+        with st.expander('활동 검색 기준과 결과'):
+            st.write(r.get('search_log',[]))
