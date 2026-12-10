@@ -39,6 +39,13 @@ NAVER_BLOG_APIS = {
 }
 
 
+NAVER_WEB_APIS = {
+    'hub': ('https://naverapihub.apigw.ntruss.com/search/v1/webkr',
+            'X-NCP-APIGW-API-KEY-ID', 'X-NCP-APIGW-API-KEY'),
+    'developers': ('https://openapi.naver.com/v1/search/webkr.json',
+                   'X-Naver-Client-Id', 'X-Naver-Client-Secret'),
+}
+
 
 def embed(text):
     """외부 모델 다운로드 없는 문자 n-gram 해싱. 의미 임베딩은 아님."""
@@ -377,6 +384,42 @@ def naver_blog_search(query, client_id='', client_secret='', provider='hub'):
         return {'status':'error','posts':[],'message':'네이버 블로그 응답을 처리하지 못했습니다.'}
 
 
+
+def naver_web_search(query, client_id='', client_secret='', provider='hub'):
+    """웹문서 API의 제목/요약/링크만 반환. 본문을 읽거나 사실로 확정하지 않는다."""
+    result={'status':'unavailable','query':query,'documents':[]}
+    client_id,client_secret=str(client_id or '').strip(),str(client_secret or '').strip()
+    if not client_id or not client_secret: return result
+    if provider not in NAVER_WEB_APIS:
+        return dict(result,status='configuration_error')
+    endpoint,id_header,secret_header=NAVER_WEB_APIS[provider]
+    req=Request(endpoint+'?'+urlencode({'query':query,'display':3}),headers={'Accept':'application/json'})
+    req.add_unredirected_header(id_header,client_id)
+    req.add_unredirected_header(secret_header,client_secret)
+    try:
+        with urlopen(req,timeout=6) as response:
+            payload=json.load(response)
+        if not isinstance(payload,dict) or not isinstance(payload.get('items'),list):
+            raise ValueError('웹문서 응답 형식 오류')
+        urls=set();documents=[]
+        for item in payload['items']:
+            if not isinstance(item,dict): continue
+            title=_naver_text(item.get('title'));url=item.get('link','')
+            if not isinstance(url,str) or urlparse(url).scheme not in ['http','https'] or not urlparse(url).netloc: continue
+            canonical=url.split('#',1)[0]
+            if not title or canonical in urls: continue
+            urls.add(canonical)
+            documents.append({'title':title,'summary':_naver_text(item.get('description')),'url':url})
+        return dict(result,status='searched' if documents else 'empty',documents=documents)
+    except HTTPError as exc:
+        code=exc.code;exc.close()
+        status={401:'authentication_error',403:'forbidden',429:'rate_limit'}.get(code,'http_error')
+        return dict(result,status=status,http_status=code)
+    except (OSError,HTTPException):
+        return dict(result,status='connection_error')
+    except (ValueError,TypeError):
+        return dict(result,status='response_error')
+
 def naver_local_search(station, categories, client_id='', client_secret='', provider='hub', query_terms=None):
     client_id = str(client_id or '').strip()
     client_secret = str(client_secret or '').strip()
@@ -441,13 +484,13 @@ def naver_diagnosis(result=None, configured=True):
         'unavailable':'서버에서 NAVER_CLIENT_ID 또는 NAVER_CLIENT_SECRET을 읽지 못했습니다. Streamlit Cloud Settings → Secrets의 이름과 값을 확인하고 앱을 재시작하세요.',
         'configuration_error':'NAVER_SEARCH_PROVIDER는 hub 또는 developers여야 합니다. API HUB에서 받은 키는 hub를 사용하세요.',
         'authentication_error':'HTTP 401: 인증이 거부됐습니다. 발급처와 Client ID·Secret 쌍을 확인하세요. API HUB 키는 hub, 기존 개발자센터 키는 developers입니다.',
-        'forbidden':'HTTP 403: 접근이 거부됐습니다. 네이버 콘솔에서 해당 앱의 지역 검색 사용 설정·키 권한을 확인하세요.',
+        'forbidden':'HTTP 403: 접근이 거부됐습니다. 네이버 콘솔에서 해당 앱의 검색 API 사용 설정·키 권한을 확인하세요.',
         'rate_limit':'HTTP 429: 호출 한도에 도달했습니다. 사용량을 확인한 뒤 다시 시도하세요.',
         'connection_error':'네이버 서버 연결에 실패했습니다. 배포 서버의 외부 통신과 네트워크 상태를 확인하세요.',
         'response_error':'네이버 응답을 읽지 못했습니다. 접속 주소와 API 제공처 설정을 확인하세요.',
         'http_error':'네이버 서버가 HTTP 오류를 반환했습니다. 아래 검색 기록의 상태 코드를 확인하세요.',
         'empty':'네이버 연결은 정상입니다. 이 검색어의 장소 결과가 없습니다.',
-        'searched':'네이버 장소 검색에 정상 연결됐습니다.',
+        'searched':'네이버 검색에 정상 연결됐습니다.',
     }
     return messages.get(status,'네이버 검색 일부가 완료되지 않았습니다. 아래 검색 기록을 확인하세요.')
 
@@ -503,7 +546,7 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     choices=eligible[:3]
     if best not in choices: choices=[best]+choices[:2]
     saved={c:knowledge.search(best['station'],c,text) for c in req['categories']}
-    activities=[];seen=set();blog_limited=api_failed;global_urls=set()
+    activities=[];seen=set();blog_limited=api_failed;web_blocked=api_failed;global_urls=set()
     for category in req['categories']:
         if mode=='naver_search':
             group=next(g for g in live[best['station']]['groups'] if g['category']==category)
@@ -519,10 +562,24 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
             if mode=='naver_search' and not blog_limited:
                 found=naver_blog_search(f"{station_label(best['station'])} {place['name']} 후기",naver_client_id,naver_client_secret,naver_provider)
                 status=found['status'];blog_limited=status in ['rate_limit','authentication_error','forbidden']
+                if status in ['rate_limit','authentication_error']: web_blocked=True
                 for post in found.get('posts',[]):
                     if post.get('url') and post['url'] not in global_urls:
                         global_urls.add(post['url']);posts.append(post)
-            activities.append(dict(place,activity_label=activity_labels[category],blog={'status':status,'posts':posts[:2]}))
+            web={'status':'skipped','documents':[]}
+            if mode=='naver_search' and not web_blocked:
+                query=f"{station_label(best['station'])} {query_terms[category]} {place['name']}"
+                web=naver_web_search(query,naver_client_id,naver_client_secret,naver_provider)
+                web_blocked=web['status'] in ['rate_limit','authentication_error']
+                if web['status']=='rate_limit': blog_limited=True
+                documents=[]
+                for document in web.get('documents',[]):
+                    if document['url'] not in global_urls:
+                        global_urls.add(document['url']);documents.append(document)
+                web['documents']=documents
+            trace.append({'tool':'naver_web_search','activity':category,'status':web['status']})
+            activities.append(dict(place,activity_label=activity_labels[category],
+                blog={'status':status,'posts':posts[:2]},web=web))
             break
     extras=[]
     for category in ['식당','카페','놀거리']:

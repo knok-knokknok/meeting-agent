@@ -36,6 +36,15 @@ def render_place(place):
     if posts:
         st.caption(posts[0].get('summary',''))
         if posts[0].get('url'): st.link_button('블로그 후기',posts[0]['url'])
+    web=place.get('web',{})
+    if web.get('documents'):
+        with st.expander('웹 검색 자료'):
+            st.caption('네이버 웹문서 검색의 제목과 요약입니다. 본문·최신 운영 정보는 원문에서 확인하세요.')
+            for document in web['documents']:
+                st.link_button(document['title'],document['url'])
+                st.caption(document.get('summary',''))
+    elif web.get('status') not in [None,'skipped','empty']:
+        st.caption('웹문서 검색: '+agent.naver_diagnosis(web))
     if place.get('source_url'): st.link_button('장소 출처',place['source_url'])
     if place.get('blog',{}).get('status')=='database_fallback': st.caption('저장 자료 · 현재 영업 및 가격은 확인 필요')
 
@@ -51,7 +60,12 @@ with left:
             st.caption('인증키는 화면에 표시하지 않습니다. API HUB 키는 서버의 NAVER_SEARCH_PROVIDER를 hub로 설정하세요.')
             if st.button('연결 상태 확인'):
                 probe=agent.naver_local_search('강남',['카페'],setting('NAVER_CLIENT_ID'),setting('NAVER_CLIENT_SECRET'),setting('NAVER_SEARCH_PROVIDER','hub'))
-                st.info(agent.naver_diagnosis(probe))
+                st.info('장소: '+agent.naver_diagnosis(probe))
+                if probe['status'] in ['searched','empty']:
+                    for label,search in [('블로그',agent.naver_blog_search),('웹문서',agent.naver_web_search)]:
+                        checked=search('강남역 카페',setting('NAVER_CLIENT_ID'),setting('NAVER_CLIENT_SECRET'),setting('NAVER_SEARCH_PROVIDER','hub'))
+                        st.info(label+': '+agent.naver_diagnosis(checked))
+                        if checked['status'] in ['rate_limit','authentication_error']: break
         clicked=st.button('추천받기',type='primary',use_container_width=True)
         if clicked:
             try:
