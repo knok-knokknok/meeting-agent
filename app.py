@@ -24,10 +24,21 @@ st.caption('약속 장소 추천 에이전트')
 st.markdown("""<style>.block-container{max-width:1200px;padding-top:2rem} div[data-testid="stVerticalBlockBorderWrapper"]{background:white;border-radius:14px} .stApp{background:#f7f8fb} button[kind="primary"]{background:#5948ed;border:0} </style>""",unsafe_allow_html=True)
 
 def setting(name,default=''):
-    return str(secret(name,os.getenv(name,default)) or '').strip()
+    return str(secret(name,'') or os.getenv(name,default) or '').strip()
 @st.cache_resource
 def load_knowledge(mtime):
     return agent.Knowledge()
+def render_place(place):
+    st.markdown('**'+place['name']+'**')
+    st.caption(place.get('category',''))
+    st.write(place.get('feature',''))
+    posts=place.get('blog',{}).get('posts',[])
+    if posts:
+        st.caption(posts[0].get('summary',''))
+        if posts[0].get('url'): st.link_button('블로그 후기',posts[0]['url'])
+    if place.get('source_url'): st.link_button('장소 출처',place['source_url'])
+    if place.get('blog',{}).get('status')=='database_fallback': st.caption('저장 자료 · 현재 영업 및 가격은 확인 필요')
+
 left,right=st.columns([1,1.5],gap='large')
 with left:
     with st.container(border=True):
@@ -36,6 +47,11 @@ with left:
         with st.expander('조건 직접 설정 (선택)'):
             use_limit=st.checkbox('최대 이동시간 지정')
             limit=st.number_input('최대 이동시간(분)',1,300,60)
+        with st.expander('네이버 연결 확인'):
+            st.caption('인증키는 화면에 표시하지 않습니다. API HUB 키는 서버의 NAVER_SEARCH_PROVIDER를 hub로 설정하세요.')
+            if st.button('연결 상태 확인'):
+                probe=agent.naver_local_search('강남',['카페'],setting('NAVER_CLIENT_ID'),setting('NAVER_CLIENT_SECRET'),setting('NAVER_SEARCH_PROVIDER','hub'))
+                st.info(agent.naver_diagnosis(probe))
         clicked=st.button('추천받기',type='primary',use_container_width=True)
         if clicked:
             try:
@@ -66,6 +82,9 @@ with right:
         st.info('제한시간을 만족하는 역을 찾지 못했습니다. 시간을 늘려 다시 검색해 주세요.')
     elif r['status'] in ['no_cafe','no_activity']:
         st.info(r.get('message','요청한 활동의 장소를 찾지 못했습니다. 조건을 바꾸어 다시 검색해 주세요.'))
+        st.caption(r.get('connection_message',''))
+        with st.expander('활동별 검색 기록'):
+            st.write(r.get('search_log',[]))
     else:
         choices=r.get('choices', [r['meeting']])
         names=[x['station'] for x in choices]
@@ -98,7 +117,8 @@ with right:
         if r.get('mode')=='naver_search':
             st.caption('기준 역과 2역 이내 주변 역 중 요청한 활동 모두에 네이버 검색 결과가 있는 역입니다.')
         else:
-            st.caption('네이버 검색을 사용할 수 없어 저장 DB에서 활동 자료가 있는 역을 추천했습니다.')
+            st.warning(r.get('connection_message','네이버 연결 설정을 확인해 주세요.'))
+            st.caption('현재 결과는 저장 DB를 사용한 대체 추천입니다.')
         st.caption(f"평균 {meeting['mean']}분 · 최대 {meeting['max']}분 · 시간 차이 {meeting['gap']}분")
         with st.container(border=True):
             st.subheader('참여자별 이동 시간')
@@ -108,16 +128,18 @@ with right:
         with st.container(border=True):
             st.subheader('추천 장소')
             st.caption('검색 결과와 저장 자료를 활용합니다. 영업 여부·가격·역에서의 거리는 방문 전 확인하세요.')
-            for i,p in enumerate(r['activities']):
-                st.markdown('**'+p['name']+'** · '+p.get('category',''))
-                st.write(p.get('feature',''))
-                posts=p.get('blog',{}).get('posts',[])
-                if posts:
-                    st.caption(posts[0].get('summary',''))
-                    if posts[0].get('url'): st.link_button('블로그 후기',posts[0]['url'])
-                if p.get('source_url'): st.link_button('장소 출처',p['source_url'])
-                if p.get('blog',{}).get('status')=='database_fallback': st.caption('저장된 장소 자료')
-            if not r['activities']: st.info('장소 자료를 찾지 못했습니다.')
+            for category in req['categories']:
+                st.markdown('### '+r.get('activity_labels',{}).get(category,category))
+                matches=[p for p in r['activities'] if p.get('activity_category')==category]
+                for place in matches: render_place(place)
+                if not matches: st.caption('해당 활동의 장소 자료를 확보하지 못했습니다.')
+        if r.get('extra_activities'):
+            with st.container(border=True):
+                st.subheader('함께 해볼 만한 다른 활동')
+                st.caption('선택한 역의 저장 자료 중 요청 외 활동입니다. 위 요청 활동 추천과 별도로 표시합니다.')
+                for place in r['extra_activities']:
+                    st.markdown('**'+place.get('activity_label','기타 활동')+'**')
+                    render_place(place)
         with st.expander('다른 후보 역 비교'):
             st.table([{'역':x['station'],'평균(분)':x['mean'],'최대(분)':x['max'],'편차(분)':x['gap']} for x in r['ranking']])
         st.caption('검색 결과는 역 주변 연관성을 바탕으로 하며 실제 도보 거리·운영 상태는 별도 확인이 필요합니다.')

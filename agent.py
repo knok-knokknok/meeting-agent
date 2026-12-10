@@ -408,12 +408,18 @@ def naver_local_search(station, categories, client_id='', client_secret='', prov
             if code in common_errors:
                 status, detail = common_errors[code]
                 result['status'] = 'partial' if any('places' in g for g in groups) else status
+                result['failure_status']=status
+                result['http_status']=code
                 result['message'] = f'네이버 검색이 중단됐습니다 (HTTP {code}). {detail}'
                 return result
             group['error'] = f'네이버 지역 검색에서 HTTP {code} 오류를 반환했습니다.'
+            group['failure_status']='http_error'
+            group['http_status']=code
         except (OSError, HTTPException):
+            group['failure_status']='connection_error'
             group['error'] = '네이버에 연결하지 못했습니다. 네트워크 상태를 확인한 뒤 다시 시도하세요.'
         except ValueError:
+            group['failure_status']='response_error'
             group['error'] = '네이버 지역 검색 응답 형식을 확인할 수 없습니다.'
 
     completed = [g['places'] for g in groups if 'places' in g]
@@ -423,6 +429,27 @@ def naver_local_search(station, categories, client_id='', client_secret='', prov
         result['status'] = 'searched' if any(completed) else 'empty'
     return result
 
+
+
+def naver_diagnosis(result=None, configured=True):
+    result=result or {}
+    status=result.get('failure_status',result.get('status','unavailable'))
+    groups=result.get('groups',[])
+    failures=[g for g in groups if g.get('failure_status')]
+    if failures: status=failures[0]['failure_status']
+    messages={
+        'unavailable':'서버에서 NAVER_CLIENT_ID 또는 NAVER_CLIENT_SECRET을 읽지 못했습니다. Streamlit Cloud Settings → Secrets의 이름과 값을 확인하고 앱을 재시작하세요.',
+        'configuration_error':'NAVER_SEARCH_PROVIDER는 hub 또는 developers여야 합니다. API HUB에서 받은 키는 hub를 사용하세요.',
+        'authentication_error':'HTTP 401: 인증이 거부됐습니다. 발급처와 Client ID·Secret 쌍을 확인하세요. API HUB 키는 hub, 기존 개발자센터 키는 developers입니다.',
+        'forbidden':'HTTP 403: 접근이 거부됐습니다. 네이버 콘솔에서 해당 앱의 지역 검색 사용 설정·키 권한을 확인하세요.',
+        'rate_limit':'HTTP 429: 호출 한도에 도달했습니다. 사용량을 확인한 뒤 다시 시도하세요.',
+        'connection_error':'네이버 서버 연결에 실패했습니다. 배포 서버의 외부 통신과 네트워크 상태를 확인하세요.',
+        'response_error':'네이버 응답을 읽지 못했습니다. 접속 주소와 API 제공처 설정을 확인하세요.',
+        'http_error':'네이버 서버가 HTTP 오류를 반환했습니다. 아래 검색 기록의 상태 코드를 확인하세요.',
+        'empty':'네이버 연결은 정상입니다. 이 검색어의 장소 결과가 없습니다.',
+        'searched':'네이버 장소 검색에 정상 연결됐습니다.',
+    }
+    return messages.get(status,'네이버 검색 일부가 완료되지 않았습니다. 아래 검색 기록을 확인하세요.')
 
 def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=None, budget=None,
               *, naver_client_id='', naver_client_secret='', naver_provider='hub', selected_station=None):
@@ -442,20 +469,25 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     base=feasible[0]
     adjacent=nearby(base['station'])
     candidates=[r for r in feasible if r['station']==base['station'] or r['station'] in adjacent]
-    query_terms={c:('산책 공원' if c=='놀거리' and '산책' in text else c) for c in req['categories']}
-    live={}; eligible=[];search_log=[]; api_failed=False
+    activity_words=[w for w in ['산책','전시','박물관','공원','등산','쇼핑','공연'] if w in text]
+    query_terms={c:(' '.join(activity_words) if c=='놀거리' and activity_words else c) for c in req['categories']}
+    activity_labels={c:(' · '.join(activity_words) if c=='놀거리' and activity_words else c) for c in req['categories']}
+    live={}; eligible=[];search_log=[]; api_failed=False;failure_result=None
     online=bool(str(naver_client_id or '').strip() and str(naver_client_secret or '').strip())
     if online:
         for row in candidates:
             result=naver_local_search(row['station'],req['categories'],naver_client_id,naver_client_secret,naver_provider,query_terms=query_terms)
             live[row['station']]=result
             search_log.append({'station':row['station'],'status':result['status'],
-                'counts':{g['category']:len(g.get('places',[])) for g in result['groups']}})
+                'counts':{g['category']:len(g.get('places',[])) for g in result['groups']},
+                'diagnosis':naver_diagnosis(result),
+                'queries':[{'query':g['query'],'count':len(g.get('places',[])), 'error':g.get('error',''), 'http_status':g.get('http_status',result.get('http_status'))} for g in result['groups']]})
             # 모든 요청 활동에 결과가 있는 역만 추천한다. DB 유무는 사용하지 않는다.
             if len(result['groups'])==len(req['categories']) and all(g.get('places') for g in result['groups']):
                 eligible.append(row)
             if result['status'] not in ['searched','empty']:
                 api_failed=True
+                failure_result=result
                 break
     mode='naver_search'
     if not online or (api_failed and not eligible):
@@ -466,7 +498,7 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     trace.append({'tool':'candidate_activity_search','observation':search_log})
     if not eligible:
         return {'status':'no_activity','request':req,'ranking':candidates[:5], 'trace':trace,
-                'mode':mode,'message':'비교한 기준 역·주변 역에서 요청한 활동을 모두 충족하는 장소 자료를 확보하지 못했습니다. 다른 활동이나 이동시간으로 다시 검색해 주세요.'}
+                'mode':mode,'search_log':search_log,'connection_message':naver_diagnosis(failure_result) if not online or api_failed else '네이버 검색 연결 정상', 'message':'비교한 기준 역·주변 역에서 요청한 활동을 모두 충족하는 장소 자료를 확보하지 못했습니다. 다른 활동이나 이동시간으로 다시 검색해 주세요.'}
     best=next((r for r in eligible if r['station']==selected_station),eligible[0])
     choices=eligible[:3]
     if best not in choices: choices=[best]+choices[:2]
@@ -482,7 +514,6 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
             pool=[dict(p,activity_category=category) for p in saved[category]]
         for place in pool:
             identity=re.sub(r'\s+','',place['name']).casefold()
-            if identity in seen: continue
             seen.add(identity)
             posts=[];status='database_fallback' if mode=='database_fallback' else 'skipped'
             if mode=='naver_search' and not blog_limited:
@@ -491,11 +522,22 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
                 for post in found.get('posts',[]):
                     if post.get('url') and post['url'] not in global_urls:
                         global_urls.add(post['url']);posts.append(post)
-            activities.append(dict(place,blog={'status':status,'posts':posts[:2]}))
+            activities.append(dict(place,activity_label=activity_labels[category],blog={'status':status,'posts':posts[:2]}))
+            break
+    extras=[]
+    for category in ['식당','카페','놀거리']:
+        if category in req['categories']: continue
+        for place in knowledge.search(best['station'],category,text,limit=3):
+            identity=re.sub(r'\s+','',place['name']).casefold()
+            if identity in seen: continue
+            seen.add(identity)
+            extras.append(dict(place,activity_category=category,activity_label=category,blog={'status':'database_fallback','posts':[]}))
             break
     coverage=len(knowledge.col.get(where={'station':best['station']})['ids'])
     return {'status':'ok','request':req,'meeting':best,'ranking':eligible[:5], 'choices':choices,
         'base_station':base['station'],'mode':mode,'search_log':search_log,
+        'connection_message':naver_diagnosis(failure_result) if not online or api_failed else '네이버 장소 검색에 정상 연결됐습니다.',
+        'activity_labels':activity_labels,'extra_activities':extras,
         'alternatives':[r for r in choices if r['station']!=best['station']],
         'saved':saved,'naver':live.get(best['station'],{'status':'unavailable','groups':[]}),
         'activities':activities,'place_count':coverage,'trace':trace,
