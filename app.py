@@ -52,7 +52,7 @@ left,right=st.columns([1,1.5],gap='large')
 with left:
     with st.container(border=True):
         st.subheader('어디서 출발하고 무엇을 하고 싶나요?')
-        text=st.text_area('약속 조건', '서울대입구역, 수원역에서 출발해. 60분 이내로 식당과 카페에 가고 싶어.',height=150,label_visibility='collapsed')
+        text=st.text_area('약속 조건', '서울대입구역, 사당역에서 출발해. 60분 이내로 식당과 카페에 가고 싶어.',height=150,label_visibility='collapsed')
         with st.expander('조건 직접 설정 (선택)'):
             use_limit=st.checkbox('최대 이동시간 지정')
             limit=st.number_input('최대 이동시간(분)',1,300,60)
@@ -141,6 +141,7 @@ with right:
             st.caption('이동시간은 추정치이며 대기·급행 및 역에서 장소까지의 이동은 포함하지 않습니다.')
         with st.container(border=True):
             st.subheader('추천 장소')
+            st.caption('활동별로 중복을 제외하고 최대 3곳씩 비교해 보세요. 자료가 적으면 찾은 만큼 표시합니다.')
             st.caption('검색 결과와 저장 자료를 활용합니다. 영업 여부·가격·역에서의 거리는 방문 전 확인하세요.')
             for category in req['categories']:
                 st.markdown('### '+r.get('activity_labels',{}).get(category,category))

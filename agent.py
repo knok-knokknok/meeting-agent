@@ -555,8 +555,11 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
                 activity_category=category,verification_status='네이버 장소 검색 결과') for p in group['places']]
         else:
             pool=[dict(p,activity_category=category) for p in saved[category]]
+        category_seen=set();category_count=0
         for place in pool:
             identity=re.sub(r'\s+','',place['name']).casefold()
+            if identity in category_seen: continue
+            category_seen.add(identity)
             seen.add(identity)
             posts=[];status='database_fallback' if mode=='database_fallback' else 'skipped'
             if mode=='naver_search' and not blog_limited:
@@ -580,7 +583,8 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
             trace.append({'tool':'naver_web_search','activity':category,'status':web['status']})
             activities.append(dict(place,activity_label=activity_labels[category],
                 blog={'status':status,'posts':posts[:2]},web=web))
-            break
+            category_count+=1
+            if category_count>=3: break
     extras=[]
     for category in ['식당','카페','놀거리']:
         if category in req['categories']: continue
@@ -589,7 +593,6 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
             if identity in seen: continue
             seen.add(identity)
             extras.append(dict(place,activity_category=category,activity_label=category,blog={'status':'database_fallback','posts':[]}))
-            break
     coverage=len(knowledge.col.get(where={'station':best['station']})['ids'])
     return {'status':'ok','request':req,'meeting':best,'ranking':eligible[:5], 'choices':choices,
         'base_station':base['station'],'mode':mode,'search_log':search_log,
@@ -598,13 +601,13 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
         'alternatives':[r for r in choices if r['station']!=best['station']],
         'saved':saved,'naver':live.get(best['station'],{'status':'unavailable','groups':[]}),
         'activities':activities,'place_count':coverage,'trace':trace,
-        'plan':' → '.join(p['activity_category']+': '+p['name'] for p in activities),'travel_basis':NETWORK['basis']}
+        'plan':' / '.join(activity_labels[c]+': '+', '.join(p['name'] for p in activities if p['activity_category']==c) for c in req['categories']),'travel_basis':NETWORK['basis']}
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--build-db', action='store_true')
-    parser.add_argument('--text', default='서울대입구역, 수원역에서 출발해. 식당과 카페에 가고 싶어.')
+    parser.add_argument('--text', default='서울대입구역, 사당역에서 출발해. 식당과 카페에 가고 싶어.')
     args = parser.parse_args()
     knowledge = Knowledge()
     if args.build_db:
