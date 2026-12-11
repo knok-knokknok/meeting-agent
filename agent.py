@@ -23,6 +23,10 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent
 NETWORK = json.loads((ROOT / 'data/network.json').read_text(encoding='utf-8'))
 STATIONS = sorted({n['station'] for n in NETWORK['nodes']})
+class InputError(ValueError):
+    """사용자가 입력을 고쳐 해결할 수 있는 오류."""
+
+
 MODEL = os.getenv('OPENAI_MODEL', '')
 DIM = 384
 NAVER_LOCAL_APIS = {
@@ -237,19 +241,33 @@ def json_text(text):
 
 def parse(text, key='', model=MODEL, base_url=None):
     """키가 있으면 LLM으로 구조화. 실패 시 명시적으로 규칙 파싱."""
+    if not isinstance(text, str) or not text.strip():
+        raise InputError('출발역과 활동이 비어 있습니다. 출발역 2~4개와 하고 싶은 활동을 적어 주세요.')
     text = text.replace('강화문', '광화문')
     # 긴 역명 우선, 언급 순서와 중복 출발 인원 보존.
     aliases = {s:s for s in STATIONS}
     aliases['서울']='서울역'
     for name,lines in [('신촌',['2호선','경의중앙선']),('양평',['5호선','경의중앙선'])]:
         for line in lines:
-            for alias in [line+' '+name+'역',name+'역('+line+')',name+'('+line+')',name+'_'+line]:
+            for alias in [line+' '+name+'역',line+' '+name,line+name+'역',name+'역 '+line,name+' '+line,name+'역'+line,name+'역('+line+')',name+'역 ('+line+')',name+'('+line+')',name+' ('+line+')',name+'_'+line]:
                 aliases[alias] = name+'_'+line
     for ambiguous in ['신촌','양평']:
         aliases[ambiguous+'역'] = ambiguous
         aliases[ambiguous] = ambiguous
     pattern = r'(?<![가-힣A-Za-z0-9_])('+'|'.join(re.escape(s) for s in sorted(aliases,key=len,reverse=True))+r')(?:역)?(?=$|[\s,，/·와과은는이가에랑하])'
-    origins=[aliases[m.group(1)] for m in re.finditer(pattern,text)]
+    matches = list(re.finditer(pattern, text))
+    origins = [aliases[m.group(1)] for m in matches]
+    # 일부만 인식하고 나머지 출발역을 버린 채 추천하지 않습니다.
+    unknown = [m.group() for m in re.finditer(r'[가-힣A-Za-z0-9_]+역(?=$|[\s,，/·와과은는이가에랑하])', text)
+               if m.group() not in {'지역', '영역', '광역', '방역', '통역', '번역', '배역', '용역', '무역'}
+               and not any(found.start() <= m.start() and m.end() <= found.end() for found in matches)]
+    if unknown:
+        raise InputError('지원 범위에서 찾을 수 없는 역: '+', '.join(dict.fromkeys(unknown))+
+                         '. 역 이름의 오타와 지원 노선을 확인하고, 지원 범위의 출발역으로 바꿔 주세요.')
+    if any(o in ['신촌', '양평'] for o in origins):
+        raise InputError('신촌·양평은 노선을 적어 주세요. 예: 2호선 신촌역, 경의중앙선 신촌역, 5호선 양평역, 경의중앙선 양평역')
+    if len(origins) > 4:
+        raise InputError(f'출발역이 {len(origins)}개로 인식됐습니다. 출발역은 2~4개까지 입력할 수 있으니 4개 이하로 줄여 주세요.')
     request = {'origins': origins, 'purpose': '데이트' if '데이트' in text else ('가족 모임' if '가족' in text else '일반 모임'),
                'categories': [c for c,words in {'식당':['식당','밥','식사','맛집'], '카페':['카페','커피','디저트'], '술집':['술집','맥주','한잔'], '놀거리':['놀거리','산책','전시','박물관','공원','등산','쇼핑','공연']}.items() if any(w in text for w in words)] or ['식당','카페'],
                'budget': None, 'max_minutes': 60,
@@ -286,21 +304,21 @@ def parse(text, key='', model=MODEL, base_url=None):
 
 def validate_request(request):
     if not isinstance(request.get('origins'),list) or not 2 <= len(request['origins']) <= 4:
-        raise ValueError('출발역 2~4개를 입력하세요. 예: 혜화역, 수원역에서 출발해.')
+        raise InputError('출발역을 2~4개 입력해 주세요. 역 이름을 정확히 쓰고 쉼표로 구분해 주세요. 예: 혜화역, 수원역에서 출발해.')
     request['origins']=[str(o).removesuffix('역') if str(o) not in STATIONS else str(o) for o in request['origins']]
     request['origins']=['서울역' if o=='서울' else o for o in request['origins']]
     if any(o in ['신촌','양평'] for o in request['origins']):
-        raise ValueError('신촌·양평은 노선을 적어 주세요. 예: 2호선 신촌역, 경의중앙선 신촌역, 5호선 양평역, 경의중앙선 양평역')
+        raise InputError('신촌·양평은 노선을 적어 주세요. 예: 2호선 신촌역, 경의중앙선 신촌역, 5호선 양평역, 경의중앙선 양평역')
     unknown=[o for o in request['origins'] if o not in STATIONS]
     if unknown:
-        raise ValueError('지원 노선에서 찾을 수 없는 역: '+', '.join(unknown))
+        raise InputError('지원 노선에서 찾을 수 없는 역: '+', '.join(unknown)+'. 역 이름과 지원 노선을 확인해 출발역을 바꿔 주세요.')
     request['max_minutes']=int(request['max_minutes'])
     if not 1 <= request['max_minutes'] <= 300:
-        raise ValueError('최대 이동시간은 1~300분으로 입력하세요.')
+        raise InputError('최대 이동시간은 1~300분으로 입력하세요.')
     if request['budget'] is not None:
         request['budget']=max(0,int(request['budget']))
     if not isinstance(request.get('categories'),list):
-        raise ValueError('활동 종류를 확인해 주세요.')
+        raise InputError('활동 종류를 확인해 주세요.')
     request['categories']=list(dict.fromkeys(c for c in request['categories'] if c in ['식당','카페','술집','놀거리'])) or ['식당','카페']
     if request.get('priority') not in ['fairness','fastest']:
         request['priority']='fairness'

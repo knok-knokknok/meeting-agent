@@ -19,9 +19,22 @@ def secret(name, default=''):
         return default
 
 st.set_page_config(page_title='우리 어디서 볼까?', page_icon='🚉', layout='wide')
+# Streamlit의 현재 테마 색을 그대로 사용해 밝은/어두운 테마 모두 지원합니다.
+st.markdown("""<style>
+.block-container {max-width:1200px; padding-top:6rem; padding-bottom:3rem;}
+h1 {line-height:1.3 !important; padding-top:0.35rem !important; overflow:visible;}
+div[data-testid="stVerticalBlockBorderWrapper"] {border-radius:14px;}
+button[kind="primary"] {background:#5948ed; color:#fff; border:0;}
+button[kind="primary"]:hover {background:#4938d5; color:#fff;}
+@media (max-width:640px) {
+    .block-container {padding-top:5rem;}
+    h1 {font-size:2rem !important;}
+}
+</style>""",unsafe_allow_html=True)
 st.title('우리 어디서 볼까?')
 st.caption('약속 장소 추천 에이전트')
-st.markdown("""<style>.block-container{max-width:1200px;padding-top:2rem} div[data-testid="stVerticalBlockBorderWrapper"]{background:white;border-radius:14px} .stApp{background:#f7f8fb} button[kind="primary"]{background:#5948ed;border:0} </style>""",unsafe_allow_html=True)
+st.markdown('**지원 범위 · 서울을 지나는 지하철 노선의 등록 역** (서울 밖 구간 포함)')
+st.caption('1~9호선 · 경의중앙선 · 수인분당선 · 신분당선 · 신림선 / 그 외 노선은 현재 지원하지 않습니다.')
 
 def setting(name,default=''):
     return str(secret(name,'') or os.getenv(name,default) or '').strip()
@@ -52,6 +65,8 @@ left,right=st.columns([1,1.5],gap='large')
 with left:
     with st.container(border=True):
         st.subheader('어디서 출발하고 무엇을 하고 싶나요?')
+        st.markdown('각자의 **출발역 2~4개**와 하고 싶은 활동을 입력해 주세요. 역 사이는 쉼표로 구분해 주세요.')
+        st.caption('신촌·양평은 노선까지 적어 주세요. 예: 2호선 신촌역 / 경의중앙선 신촌역 / 5호선 양평역 / 경의중앙선 양평역')
         text=st.text_area('약속 조건', '서울대입구역, 사당역에서 출발해. 60분 이내로 식당과 카페에 가고 싶어.',height=150,label_visibility='collapsed')
         with st.expander('조건 직접 설정 (선택)'):
             use_limit=st.checkbox('최대 이동시간 지정')
@@ -68,7 +83,11 @@ with left:
                         if checked['status'] in ['rate_limit','authentication_error']: break
         clicked=st.button('추천받기',type='primary',use_container_width=True)
         if clicked:
+            # 새 입력 실패 시 이전 추천을 새 결과처럼 보여주지 않습니다.
+            for state_key in ('result', 'station_cache', 'submitted_text', 'submitted_limit', 'selected_station'):
+                st.session_state.pop(state_key, None)
             try:
+                agent.parse(text)  # DB 로딩과 외부 API 호출 전에 입력을 확인합니다.
                 with st.spinner('이동시간과 장소를 찾고 있어요…'):
                     result=agent.run_agent(text,load_knowledge((agent.ROOT/'data/places_source.csv').stat().st_mtime_ns),
                         setting('OPENAI_API_KEY'),setting('OPENAI_MODEL'),setting('OPENAI_BASE_URL') or None,
@@ -79,8 +98,11 @@ with left:
                     st.session_state['submitted_text']=text
                     st.session_state['submitted_limit']=int(limit) if use_limit else None
                     st.session_state.pop('selected_station',None)
+            except agent.InputError as exc:
+                st.warning(str(exc))
+                st.info('입력창을 수정한 뒤 ‘추천받기’를 다시 눌러 주세요. 예: 2호선 신촌역, 사당역에서 출발해. 60분 이내로 식당과 카페에 가고 싶어.')
             except Exception:
-                st.error('입력한 출발역과 실행 환경 설정을 확인해 주세요.')
+                st.error('추천을 처리하지 못했습니다. 잠시 후 ‘추천받기’를 다시 눌러 주세요. 문제가 계속되면 ‘네이버 연결 확인’에서 상태를 확인해 주세요.')
         r=st.session_state.get('result')
         if r:
             req=r['request']; st.markdown('**분석한 조건**')
@@ -91,7 +113,7 @@ with left:
             if req.get('budget') is not None: st.caption('예산은 가격 자료가 부족해 참고 정보로만 표시합니다.')
 with right:
     if not r:
-        st.info('왼쪽에 출발역과 하고 싶은 활동을 입력해 주세요.')
+        st.info('출발역 2~4개와 하고 싶은 활동을 입력하고 ‘추천받기’를 눌러 주세요.')
     elif r['status']=='no_feasible':
         st.info('제한시간을 만족하는 역을 찾지 못했습니다. 시간을 늘려 다시 검색해 주세요.')
     elif r['status'] in ['no_cafe','no_activity']:
