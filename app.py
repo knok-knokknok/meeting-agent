@@ -32,7 +32,7 @@ button[kind="primary"]:hover {background:#4938d5; color:#fff;}
 }
 </style>""",unsafe_allow_html=True)
 st.title('우리 어디서 볼까?')
-st.caption('서울을 지나는 지하철로 약속 장소 찾기 · 서울 밖 구간 포함')
+st.caption('약속 장소 추천 에이전트')
 
 def setting(name,default=''):
     return str(secret(name,'') or os.getenv(name,default) or '').strip()
@@ -64,11 +64,17 @@ with left:
     with st.container(border=True):
         st.subheader('출발역과 하고 싶은 활동')
         st.caption('출발역 2~4개를 쉼표로 구분 · 신촌·양평은 노선도 입력')
-        text=st.text_area('약속 조건', '서울대입구역, 사당역에서 출발해. 60분 이내로 식당과 카페에 가고 싶어.',height=110,label_visibility='collapsed')
+        text=st.text_area('약속 조건', '서울대입구역, 사당역에서 출발해. 20분 이내로 식당과 카페에 가고 싶어.',height=110,label_visibility='collapsed')
         clicked=st.button('추천받기',type='primary',use_container_width=True)
         with st.expander('조건 직접 설정 (선택)'):
+            st.caption('선택한 항목은 위 문장보다 우선 적용됩니다.')
+            use_origins=st.checkbox('출발역 직접 지정')
+            origin_text=st.text_input('출발역 2~4개',placeholder='2호선 신촌역, 사당역',disabled=not use_origins)
+            use_activities=st.checkbox('활동 직접 선택')
+            activities=st.multiselect('하고 싶은 활동',['식당','카페','쇼핑','놀거리','술집','기타(직접 입력)'],default=['식당','카페'],disabled=not use_activities)
+            other_activity=st.text_input('기타 활동',placeholder='예: 볼링, 방탈출',max_chars=60,disabled=not (use_activities and '기타(직접 입력)' in activities))
             use_limit=st.checkbox('최대 이동시간 지정')
-            limit=st.number_input('최대 이동시간(분)',1,300,60)
+            limit=st.number_input('최대 이동시간(분)',1,300,20,disabled=not use_limit)
         with st.expander('네이버 연결 확인'):
             st.caption('인증키는 화면에 표시하지 않습니다. API HUB 키는 서버의 NAVER_SEARCH_PROVIDER를 hub로 설정하세요.')
             if st.button('연결 상태 확인'):
@@ -82,18 +88,31 @@ with left:
         with st.expander('입력 예시 · 지원 노선'):
             st.markdown('**예시** · 2호선 신촌역, 사당역에서 출발해. 60분 이내로 식당과 카페에 가고 싶어.')
             st.caption('신촌: 2호선 / 경의중앙선 · 양평: 5호선 / 경의중앙선')
-            st.caption('지원 노선: 1~9호선 · 경의중앙선 · 수인분당선 · 신분당선 · 신림선의 등록 역. 그 외 노선은 현재 지원하지 않습니다.')
+            st.caption('구현 범위: 1-9호선, 신분당선, 수인분당선, 경의중앙선, 신림선')
         if clicked:
             # 새 입력 실패 시 이전 추천을 새 결과처럼 보여주지 않습니다.
-            for state_key in ('result', 'station_cache', 'submitted_text', 'submitted_limit', 'selected_station'):
+            for state_key in ('result', 'station_cache', 'submitted_text', 'submitted_limit', 'selected_station', 'submitted_origins', 'submitted_activities'):
                 st.session_state.pop(state_key, None)
             try:
-                agent.parse(text)  # DB 로딩과 외부 API 호출 전에 입력을 확인합니다.
+                explicit_origins=agent.parse(origin_text+'에서 출발해.')[0]['origins'] if use_origins else None
+                explicit_activities=None
+                if use_activities:
+                    explicit_activities=[c for c in activities if c!='기타(직접 입력)']
+                    if '기타(직접 입력)' in activities:
+                        if not other_activity.strip():
+                            raise agent.InputError('기타 활동을 입력해 주세요. 예: 볼링, 방탈출')
+                        explicit_activities.extend(c.strip() for c in other_activity.replace('，',',').split(',') if c.strip())
+                    if not explicit_activities:
+                        raise agent.InputError('활동을 하나 이상 선택해 주세요.')
+                agent.parse(text, origins_override=explicit_origins)
                 with st.spinner('이동시간과 장소를 찾고 있어요…'):
                     result=agent.run_agent(text,load_knowledge((agent.ROOT/'data/places_source.csv').stat().st_mtime_ns),
                         setting('OPENAI_API_KEY'),setting('OPENAI_MODEL'),setting('OPENAI_BASE_URL') or None,
                         int(limit) if use_limit else None,naver_client_id=setting('NAVER_CLIENT_ID'),
-                        naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'))
+                        naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'),
+                        explicit_origins=explicit_origins,explicit_activities=explicit_activities)
+                    st.session_state['submitted_origins']=explicit_origins
+                    st.session_state['submitted_activities']=explicit_activities
                     st.session_state['result']=result
                     st.session_state['station_cache']={result['meeting']['station']:result} if result.get('meeting') else {}
                     st.session_state['submitted_text']=text
@@ -139,7 +158,9 @@ with right:
                         updated=agent.run_agent(st.session_state['submitted_text'],load_knowledge((agent.ROOT/'data/places_source.csv').stat().st_mtime_ns),
                             setting('OPENAI_API_KEY'),setting('OPENAI_MODEL'),setting('OPENAI_BASE_URL') or None,
                             st.session_state['submitted_limit'],naver_client_id=setting('NAVER_CLIENT_ID'),
-                            naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'),selected_station=selected)
+                            naver_client_secret=setting('NAVER_CLIENT_SECRET'),naver_provider=setting('NAVER_SEARCH_PROVIDER','hub'),selected_station=selected,
+                            explicit_origins=st.session_state.get('submitted_origins'),
+                            explicit_activities=st.session_state.get('submitted_activities'))
                     if updated.get('status')=='ok' and updated['meeting']['station']==selected:
                         updated['choices']=choices
                         cache[selected]=updated

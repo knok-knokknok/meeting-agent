@@ -239,9 +239,9 @@ def json_text(text):
     return json.loads(text)
 
 
-def parse(text, key='', model=MODEL, base_url=None):
+def parse(text, key='', model=MODEL, base_url=None, origins_override=None):
     """키가 있으면 LLM으로 구조화. 실패 시 명시적으로 규칙 파싱."""
-    if not isinstance(text, str) or not text.strip():
+    if (not isinstance(text, str) or not text.strip()) and origins_override is None:
         raise InputError('출발역과 활동이 비어 있습니다. 출발역 2~4개와 하고 싶은 활동을 적어 주세요.')
     text = text.replace('강화문', '광화문')
     # 긴 역명 우선, 언급 순서와 중복 출발 인원 보존.
@@ -261,6 +261,9 @@ def parse(text, key='', model=MODEL, base_url=None):
     unknown = [m.group() for m in re.finditer(r'[가-힣A-Za-z0-9_]+역(?=$|[\s,，/·와과은는이가에랑하])', text)
                if m.group() not in {'지역', '영역', '광역', '방역', '통역', '번역', '배역', '용역', '무역'}
                and not any(found.start() <= m.start() and m.end() <= found.end() for found in matches)]
+    if origins_override is not None:
+        origins = list(origins_override)
+        unknown = []
     if unknown:
         raise InputError('지원 범위에서 찾을 수 없는 역: '+', '.join(dict.fromkeys(unknown))+
                          '. 역 이름의 오타와 지원 노선을 확인하고, 지원 범위의 출발역으로 바꿔 주세요.')
@@ -293,6 +296,8 @@ def parse(text, key='', model=MODEL, base_url=None):
                 instructions=prompt, input=text)
             parsed = json_text(response.output_text)
             candidate={field:parsed.get(field,value) for field,value in request.items()}
+            if origins_override is not None:
+                candidate['origins'] = list(origins_override)
             validate_request(candidate)
             request=candidate
             note = 'LLM 자연어 구조화'
@@ -513,15 +518,19 @@ def naver_diagnosis(result=None, configured=True):
     return messages.get(status,'네이버 검색 일부가 완료되지 않았습니다. 아래 검색 기록을 확인하세요.')
 
 def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=None, budget=None,
-              *, naver_client_id='', naver_client_secret='', naver_provider='hub', selected_station=None):
+              *, naver_client_id='', naver_client_secret='', naver_provider='hub', selected_station=None, explicit_origins=None, explicit_activities=None):
     trace = []
-    req, note = parse(text, key, model, base_url)
+    req, note = parse(text, key, model, base_url, origins_override=explicit_origins)
     trace.append({'tool': 'parse_request', 'observation': note})
     if max_minutes is not None:
         req['max_minutes'] = max_minutes
     if budget is not None:
         req['budget'] = budget
     validate_request(req)
+    if explicit_activities is not None:
+        if not explicit_activities or any(not isinstance(c, str) or not c.strip() or len(c) > 60 for c in explicit_activities):
+            raise InputError('활동을 선택하고 기타 활동은 60자 이내로 입력해 주세요.')
+        req['categories'] = list(dict.fromkeys(c.strip() for c in explicit_activities))
     ranking = rank(req['origins'], req['max_minutes'], req['priority'])
     trace.append({'tool': 'rank_stations', 'observation': f'{len(ranking)}개 역 계산; 장소 DB 사용 안 함'})
     feasible = [r for r in ranking if r['feasible']]
@@ -530,7 +539,7 @@ def run_agent(text, knowledge, key='', model=MODEL, base_url=None, max_minutes=N
     base=feasible[0]
     adjacent=nearby(base['station'])
     candidates=[r for r in feasible if r['station']==base['station'] or r['station'] in adjacent]
-    activity_words=[w for w in ['산책','전시','박물관','공원','등산','쇼핑','공연'] if w in text]
+    activity_words=[w for w in ['산책','전시','박물관','공원','등산','쇼핑','공연'] if w in text] if explicit_activities is None else []
     query_terms={c:(' '.join(activity_words) if c=='놀거리' and activity_words else c) for c in req['categories']}
     activity_labels={c:(' · '.join(activity_words) if c=='놀거리' and activity_words else c) for c in req['categories']}
     live={}; eligible=[];search_log=[]; api_failed=False;failure_result=None
